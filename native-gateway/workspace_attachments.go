@@ -25,6 +25,21 @@ const (
 
 var attachmentID = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
 var attachmentTooLarge = errors.New("attachment exceeds storage limits")
+var queueStageName = regexp.MustCompile(`^(\.state-[a-f0-9-]{36}|\.codex-desktop-[0-9]+)$`)
+
+const queueBindingRecord = ".queue-binding.json"
+
+type queueBindingJournal struct {
+	Stage    string   `json:"stage"`
+	ThreadID string   `json:"threadId"`
+	IDs      []string `json:"ids"`
+}
+
+type queueBindingRecoveryError struct{ error }
+
+func (a *workspaceAttachments) queueDirectory() string {
+	return filepath.Join(filepath.Dir(a.path), "remote-web-delivery")
+}
 
 type workspaceAttachments struct {
 	workspace *workspace
@@ -172,7 +187,10 @@ func attachmentWriteJSON(root *os.Root, name string, target any) error {
 	if err == nil {
 		err = f.Sync()
 	}
-	return errors.Join(err, f.Close())
+	if err := errors.Join(err, f.Close()); err != nil {
+		return errors.Join(err, root.Remove(name))
+	}
+	return nil
 }
 
 func attachmentRecord(dir *os.Root, id string) (workspaceAttachment, error) {
@@ -247,7 +265,78 @@ func (a *workspaceAttachments) lock(root *os.Root) (func(), error) {
 	host, _ := os.Hostname()
 	// Participate in both the Go transaction lock and the prior gateway's
 	// SQLite lock range. The stable lock inode is never removed by cleanup.
-	return lockConversation(root.Name(), "upload.lock", host, 0)
+	release, err := lockConversation(root.Name(), "upload.lock", host, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.recoverQueueBinding(root); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
+func (a *workspaceAttachments) recoverQueueBinding(root *os.Root) error {
+	var journal queueBindingJournal
+	if err := attachmentReadJSON(root, queueBindingRecord, 4096, &journal); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if !queueStageName.MatchString(journal.Stage) || journal.ThreadID == "" ||
+		len(utf16.Encode([]rune(journal.ThreadID))) > 256 || len(journal.IDs) == 0 || len(journal.IDs) > 20 ||
+		slices.ContainsFunc(journal.IDs, func(id string) bool { return !attachmentID.MatchString(id) }) {
+		return workspaceUnavailable
+	}
+	queuePath := a.queueDirectory()
+	parent, err := os.OpenRoot(filepath.Dir(queuePath))
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	queue, err := attachmentOpenDir(parent, filepath.Base(queuePath))
+	if err != nil {
+		return err
+	}
+	defer queue.Close()
+	file, _, err := attachmentOpenFile(queue, journal.Stage, deliveryStoreLimit)
+	pending := err == nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if pending {
+		file.Close()
+		for _, id := range journal.IDs {
+			dir, err := attachmentOpenDir(root, id)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			err = dir.Remove(attachmentLinkName(journal.ThreadID))
+			if err == nil || errors.Is(err, os.ErrNotExist) {
+				err = syncDesktopDirectory(dir.Name())
+			}
+			dir.Close()
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	if !pending {
+		if err := syncDesktopDirectory(queuePath); err != nil {
+			return err
+		}
+	}
+	if err := root.Remove(queueBindingRecord); err != nil {
+		return err
+	}
+	if pending && syncDesktopDirectory(root.Name()) == nil {
+		_ = queue.Remove(journal.Stage)
+	}
+	return nil
 }
 
 func (a *workspaceAttachments) upload(r *http.Request) (workspaceAttachment, error) {
@@ -345,6 +434,10 @@ func attachmentLinkName(thread string) string {
 }
 
 func (a *workspaceAttachments) resolve(ctx context.Context, ids []string, cwd, thread string, bind bool) ([]workspaceAttachment, error) {
+	return a.resolveWithCommit(ctx, ids, cwd, thread, bind, nil, "")
+}
+
+func (a *workspaceAttachments) resolveWithCommit(ctx context.Context, ids []string, cwd, thread string, bind bool, publish func() error, stage string) ([]workspaceAttachment, error) {
 	if ids == nil || len(ids) > 20 || cwd == "" || (bind && (thread == "" || len(utf16.Encode([]rune(thread))) > 256)) {
 		return nil, workspaceUnavailable
 	}
@@ -393,17 +486,70 @@ func (a *workspaceAttachments) resolve(ctx context.Context, ids []string, cwd, t
 		items = append(items, meta)
 	}
 	if bind {
+		name := attachmentLinkName(thread)
+		journal := queueBindingJournal{Stage: stage, ThreadID: thread}
+		if stage != "" {
+			for i, dir := range dirs {
+				if _, err := dir.Lstat(name); errors.Is(err, os.ErrNotExist) {
+					journal.IDs = append(journal.IDs, ids[i])
+				} else if err != nil {
+					return nil, err
+				}
+			}
+			if len(journal.IDs) != 0 {
+				// Make the staged name durable before it can be used as
+				// evidence that a queued edit or enqueue did not commit.
+				if err := syncDesktopDirectory(a.queueDirectory()); err != nil {
+					return nil, err
+				}
+				if err := writeDesktopJSON(filepath.Join(root.Name(), queueBindingRecord), journal); err != nil {
+					return nil, err
+				}
+			}
+		}
+		var created []*os.Root
+		rollback := func(err error) ([]workspaceAttachment, error) {
+			if len(journal.IDs) != 0 {
+				if rollbackErr := a.recoverQueueBinding(root); rollbackErr != nil {
+					return nil, &queueBindingRecoveryError{errors.Join(err, rollbackErr)}
+				}
+				return nil, err
+			}
+			for _, dir := range created {
+				err = errors.Join(err, dir.Remove(name))
+			}
+			return nil, err
+		}
 		for _, dir := range dirs {
-			name := attachmentLinkName(thread)
 			if err := attachmentWriteJSON(dir, name, workspaceAttachmentLink{ThreadID: thread}); err != nil {
 				if !os.IsExist(err) {
-					return nil, err
+					return rollback(err)
 				}
 				var existing workspaceAttachmentLink
 				if err := attachmentReadJSON(dir, name, 2048, &existing); err != nil || existing.ThreadID != thread {
-					return nil, workspaceUnavailable
+					return rollback(workspaceUnavailable)
+				}
+			} else {
+				created = append(created, dir)
+			}
+		}
+		if len(journal.IDs) != 0 {
+			for _, dir := range created {
+				if err := syncDesktopDirectory(dir.Name()); err != nil {
+					return rollback(err)
 				}
 			}
+		}
+		if publish != nil {
+			if err := publish(); err != nil {
+				return rollback(err)
+			}
+		}
+		if len(journal.IDs) != 0 {
+			if err := syncDesktopDirectory(a.queueDirectory()); err != nil {
+				return nil, &queueBindingRecoveryError{err}
+			}
+			_ = root.Remove(queueBindingRecord)
 		}
 	}
 	return items, nil
@@ -435,6 +581,17 @@ func (a *workspaceAttachments) list(r *http.Request) ([]workspaceAttachment, err
 		return nil, err
 	}
 	defer root.Close()
+	if scope == "conversation" {
+		if _, err := root.Lstat(queueBindingRecord); err == nil {
+			release, err := a.lock(root)
+			if err != nil {
+				return nil, err
+			}
+			release()
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
 	ids, err := attachmentIDsOnDisk(root)
 	if err != nil {
 		return nil, err

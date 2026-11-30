@@ -317,12 +317,48 @@ try{
   await reopen();
   await cachedTurn.waitFor();
   assert.match(await refresh.innerText(),/Offline · Showing previously loaded messages/);
+  await ssePage.waitForFunction(()=>{
+    const view=document.querySelector('#conversation');
+    return view.scrollHeight-view.clientHeight-view.scrollTop<80;
+  });
   assert.equal(await ssePage.locator('#sendButton').isDisabled(),true);
   assert.equal(readCount,beforeOffline,'offline revisit does not try to read the network');
   await sseContext.setOffline(false);
   await refresh.waitFor({state:'hidden'});
   assert.equal(await ssePage.locator('#prompt').inputValue(),'Keep this while revalidating');
   assert.equal(await ssePage.locator('#sendButton').isDisabled(),false);
+
+  phase='cached refresh failure restores live controls and retry';
+  await ssePage.evaluate(()=>globalThis.__codexWebuiDebug.openThread('thread-B'));
+  let failHistory=true;
+  const failingRead=async route=>{
+    const request=route.request().postDataJSON();
+    if(failHistory&&request.method==='thread/read'&&request.params.threadId==='progress-history'&&request.params.includeTurns){
+      failHistory=false;
+      await route.fulfill({json:{type:'rpc/error',id:request.id,error:'Fixture transient history failure'}});
+      return;
+    }
+    await route.fallback();
+  };
+  await ssePage.route('**/api/rpc',failingRead);
+  await reopen();
+  assert.equal(await ssePage.evaluate(()=>window.reopening),false);
+  await cachedTurn.waitFor();
+  assert.match(await refresh.innerText(),/Could not refresh/);
+  assert.equal(await ssePage.locator('#sendButton').isEnabled(),true);
+  await ssePage.evaluate(async()=>{
+    const d=globalThis.__codexWebuiDebug, threadId='progress-history',turnId='history-live-after-error',itemId='history-command-after-error';
+    d.notify('turn/started',{threadId,turn:{id:turnId,status:'inProgress'}});
+    d.notify('item/started',{threadId,turnId,item:{id:itemId,type:'commandExecution',command:'echo fixture'}});
+    await d.request({id:'approval-after-error',method:'item/commandExecution/requestApproval',params:{threadId,turnId,itemId,command:'echo fixture'}});
+  });
+  await ssePage.locator('.approval-card').getByText('echo fixture',{exact:true}).last().waitFor();
+  await ssePage.evaluate(()=>globalThis.__codexWebuiDebug.notify('serverRequest/resolved',{requestId:'approval-after-error'}));
+  await refresh.getByRole('button',{name:'Retry loading'}).click();
+  await refresh.waitFor({state:'hidden'});
+  assert.equal(await ssePage.locator('#sendButton').isEnabled(),true);
+  assert.equal(await ssePage.locator('#prompt').inputValue(),'Keep this while revalidating');
+  await ssePage.unroute('**/api/rpc',failingRead);
 
   phase='listed history paginates across recent-list refreshes';
   let releasePage;

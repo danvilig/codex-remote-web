@@ -54,11 +54,15 @@ const themedSelects = installThemedSelects({ t, icon: codexIcon });
 const state = { ws:null, events:null, transport:'connecting', wsFallbackTimer:null, rpcId:1, pending:new Map(), threads:[], active:null, models:[], selectedModel:'', workspaceContext:null, projectless:false, composerMode:'local', planMode:false, permissionMode:localStorage.getItem('codex-webui-permission-mode')||'default', permissionProfiles:[], permissionVisibility:{autoReview:true,fullAccess:localStorage.getItem('codex-webui-permission-full-access')!=='false'}, goalMode:false, backgroundAgentsVisible:false, cloudStartingState:null, placeholderText:null, composerMentions:[], turnWindow:null, items:new Map(), turns:new Map(), activities:new Map(), activityItems:new Map(), sideTasks:new Map(), dividers:new Map(), changes:new Map(), requestCards:new Map(), serverRequests:new Map(), motion:new Map(), turnDiffs:new Map(), activeReview:null, account:null, connected:false, config:{home:'',defaultCwd:'',projectless:false} };
 const runtimeProgress=createRuntimeProgress({state,t,icon:codexIcon,ensureTurn:ensureTurnTimeline,authRequired:()=>Boolean(globalThis.__codexWebuiAccessSession?.required),isLoading:()=>Boolean(conversationLoad)});
 const conversationUsage=createConversationUsage();
-let conversationLoad=null;
+let conversationLoad=null, failedConversationRefresh=null;
 const conversationCache=createConversationCache(), conversationReads=new Map();
 let conversationCacheGeneration=0, warmingPins=false, pinsWarmPending=false;
 function retryCachedConversation(){
-  if(conversationLoad?.cached&&conversationLoad.failed&&navigator.onLine&&state.connected&&!accessSession?.required)void openThread(state.active.id);
+  if(failedConversationRefresh&&state.active?.id&&navigator.onLine&&state.connected&&!accessSession?.required)void openThread(state.active.id);
+}
+function clearConversationLoad(){
+  conversationLoad?.finish();conversationLoad=null;
+  failedConversationRefresh?.finish();failedConversationRefresh=null;
 }
 let folderBrowse={path:'~',parent:null,selected:null};
 const reviewPreferences=(()=>{try{return createReviewPreferences(JSON.parse(localStorage.getItem('codex-webui-review-preferences')||'{}'))}catch{return createReviewPreferences({})}})();
@@ -113,7 +117,7 @@ function refreshComposerConnection() {
   if (node.textContent !== text) node.textContent = text;
 }
 for (const event of ['online', 'offline']) addEventListener(event, () => {
-  conversationLoad?.refresh();
+  conversationLoad?.refresh();failedConversationRefresh?.refresh();
   refreshComposerConnection();
   syncComposerSubmitState();
   if(event==='online'){retryCachedConversation();void warmPinnedConversations()}
@@ -127,7 +131,7 @@ function suspendTransports() {
 }
 addEventListener('codex-webui:auth-required', () => {
   conversationCacheGeneration++;conversationCache.clear();conversationReads.clear();threadNavigationRequestGate.next();
-  conversationLoad?.finish();conversationLoad=null;
+  clearConversationLoad();
   suspendTransports();refreshComposerConnection();syncComposerSubmitState();queueMicrotask(()=>accessSession?.preserveDraft());
 });
 let quickReconnectTimer=null;
@@ -409,7 +413,7 @@ function setProjectless(){workspaceContextRequestGate.next();state.projectless=t
 function resetReviewState(){state.turnDiffs.clear();state.activeReview=null;reviewPatchState='undo';renderChanges()}
 function clearConversationRuntime(){runtimeProgress.clear();workspaceMenu.close();state.requestCards.clear();for(const animation of state.motion.values())animation?.destroy?.();state.items.clear();state.turns.clear();state.activities.clear();state.activityItems.clear();state.sideTasks.clear();state.dividers.clear();state.motion.clear();renderSideTasks()}
 function rememberActiveThread(id){if(id)localStorage.setItem(ACTIVE_THREAD_STORAGE_KEY,String(id));else localStorage.removeItem(ACTIVE_THREAD_STORAGE_KEY)}
-function startNewTask(){conversationLoad?.finish();conversationLoad=null;saveComposerDraft();threadNavigationRequestGate.next();if(mobileSidebarEnabled())setSidebarOpen(false);resetActiveThreadSync();setActiveTurnId('');rememberActiveThread(null);state.active=null;if(workspaceNavigation.hasRemovedProject(state.workspaceContext?.cwd))setProjectless();state.goalMode=false;state.composerMentions=[];state.turnWindow=null;clearConversationRuntime();state.changes.clear();resetReviewState();closeComposerAutocomplete();$('#threadTitle').textContent=t('New task');$('#threadPath').textContent=state.projectless?'':$('#projectPath').textContent;restoreComposerDraft();setPlanMode(false);syncProjectControl();renderContextTray();renderContextUsage();resizePrompt();if(!$('#summaryPanel').hidden)syncSummaryPanel();showEmpty();renderThreads();$('#prompt').focus();dispatchEvent(new Event('codex-webui:workspace-change'))}
+function startNewTask(){clearConversationLoad();saveComposerDraft();threadNavigationRequestGate.next();if(mobileSidebarEnabled())setSidebarOpen(false);resetActiveThreadSync();setActiveTurnId('');rememberActiveThread(null);state.active=null;if(workspaceNavigation.hasRemovedProject(state.workspaceContext?.cwd))setProjectless();state.goalMode=false;state.composerMentions=[];state.turnWindow=null;clearConversationRuntime();state.changes.clear();resetReviewState();closeComposerAutocomplete();$('#threadTitle').textContent=t('New task');$('#threadPath').textContent=state.projectless?'':$('#projectPath').textContent;restoreComposerDraft();setPlanMode(false);syncProjectControl();renderContextTray();renderContextUsage();resizePrompt();if(!$('#summaryPanel').hidden)syncSummaryPanel();showEmpty();renderThreads();$('#prompt').focus();dispatchEvent(new Event('codex-webui:workspace-change'))}
 function useSelectedFolder(){
   const cwd=folderBrowse.selected;
   if(!cwd)return;
@@ -559,8 +563,10 @@ function selectConversation(thread){
   state.turnWindow=null;clearConversationRuntime();state.changes.clear();resetReviewState();closeComposerAutocomplete();
   renderContextTray();renderContextUsage();renderHeader();renderThreads();
 }
-function finishConversationLoad(loader, thread){
-  loader?.finish();conversationLoad=null;
+function finishConversationLoad(loader, thread, failed=false){
+  if(failed){failedConversationRefresh=loader;loader.fail()}
+  else loader.finish();
+  conversationLoad=null;
   if(loader){
     const latest=conversationCache.merge(thread);
     const visibleStart=state.turnWindow?.start||0;
@@ -571,6 +577,7 @@ function finishConversationLoad(loader, thread){
   }
   const turns=thread.turns||[],active=turns.findLast(turn=>turn.status==='inProgress');
   if(active)syncTurnRuntime(active);
+  else setActiveTurnId('');
   if(!turns.length)$('#conversation').innerHTML='<div class="list-state conversation-loading">No conversation history loaded. Send a message to continue.</div>';
   if(loader)for(const turn of turns)composerDelivery?.snapshot(thread.id,turn);
   renderPendingRequests();runtimeProgress.refresh();syncComposerSubmitState();syncReviewControls(state.activeReview);
@@ -580,7 +587,7 @@ async function openThread(id,fallbackSummary=null,retryRead=false){
   if(accessSession?.required)return false;
   const navigationId=threadNavigationRequestGate.next();
   const cached=conversationCache.get(id),keepPreview=Boolean(cached&&conversationLoad?.cached&&state.active?.id===id);
-  conversationLoad?.finish();conversationLoad=null;
+  clearConversationLoad();
   const listedSummary=state.threads.find(x=>x.id===id),summary=listedSummary||fallbackSummary,deferTransition=Boolean(fallbackSummary&&!listedSummary);
   const current=()=>threadNavigationRequestGate.isCurrent(navigationId);
   const retry=()=>void openThread(id,fallbackSummary,true);
@@ -592,7 +599,7 @@ async function openThread(id,fallbackSummary=null,retryRead=false){
       selectConversation(preview);renderThread(preview);scrollOpenedThreadToBottom(true);
     }
     syncComposerSubmitState();syncReviewControls(state.activeReview);
-    if(!navigator.onLine||!state.connected){conversationLoad.fail();return false}
+    if(!navigator.onLine||!state.connected){finishConversationLoad(conversationLoad,state.active,true);return false}
   }else if(!deferTransition){
     beginLoading();selectConversation(summary||{id});
   }
@@ -642,6 +649,7 @@ async function openThread(id,fallbackSummary=null,retryRead=false){
   }catch(e){
     if(!current())return false;
     if(cached&&bridgeErrorCode(e)===THREAD_NOT_FOUND){conversationCache.remove(id);conversationLoad.finish();selectConversation(summary||{id});beginLoading().fail();return false}
+    if(conversationLoad?.cached){finishConversationLoad(conversationLoad,state.active,true);return false}
     if(deferTransition&&!conversationLoad){toast(e?.message||'Could not load side task');return false}
     conversationLoad?.fail();return false;
   }
@@ -928,7 +936,6 @@ async function submitPrompt(event){
     const fullText=[text,...uploaded.map(item=>`Attached file ${JSON.stringify(item.name)}: ${item.path}`)].filter(Boolean).join('\n');
     const nativeInput=[...(fullText?[{type:'text',text:fullText,text_elements:[]}]:[]),...uploaded.filter(item=>item.image).map(item=>({type:'localImage',path:item.path})),...skills];
     if(turnId&&deliveryMode==='queue'){
-      await composerAttachments.prepare(submitted.mentions,cwd,targetId,true);ensureCurrent();
       clearSubmittedDraft();
       submissionAttempted=true;
       await composerDelivery.enqueue({id:submissionId,threadId:targetId,...submitted,params:{threadId:targetId,input:nativeInput,model,effort,collaborationMode:collaborationMode(planMode,model,effort),cwd,...turnPolicy}},replyOptions);
@@ -980,7 +987,7 @@ async function submitPrompt(event){
 async function importLegacyQueuedMessage(entry){
   if(entry.threadId!==state.active?.id)throw Error(t('Open the conversation before importing its paused messages.'));
   const cwd=entry.cwd||state.active?.cwd;
-  const uploaded=await composerAttachments.prepare(entry.mentions||[],cwd,entry.threadId,true);
+  const uploaded=await composerAttachments.prepare(entry.mentions||[],cwd,entry.threadId);
   const skills=await composerTools.prepare(entry.mentions||[],cwd);
   const text=[String(entry.text||'').trim(),...uploaded.map(item=>`Attached file ${JSON.stringify(item.name)}: ${item.path}`)].filter(Boolean).join('\n');
   const input=[...(text?[{type:'text',text,text_elements:[]}]:[]),...uploaded.filter(item=>item.image).map(item=>({type:'localImage',path:item.path})),...skills];
@@ -1083,7 +1090,7 @@ function scrollBottom(force=false){
 function scrollOpenedThreadToBottom(cached=false){
   if(cached){
     const root=$('#conversation'),navigation=threadNavigationRequestGate.current();
-    requestAnimationFrame(()=>{if(threadNavigationRequestGate.isCurrent(navigation)&&conversationLoad?.cached)root.scrollTop=root.scrollHeight;});
+    requestAnimationFrame(()=>{if(threadNavigationRequestGate.isCurrent(navigation))root.scrollTop=root.scrollHeight;});
     return;
   }
   scrollBottom(true);
@@ -1210,7 +1217,7 @@ $('#languageSelect').value=i18n.preference;
 $('#languageSelect').onchange=event=>i18n.setPreference(event.currentTarget.value);
 function refreshLocalizedRuntime(){
   for(const label of document.querySelectorAll('[data-server-location]'))label.textContent=serverLabel();
-  runtimeProgress.refresh();conversationLoad?.refresh();
+  runtimeProgress.refresh();conversationLoad?.refresh();failedConversationRefresh?.refresh();
   sidePanelTabs.refresh();panelSizing.sync();
   $('#languageSelect').value=i18n.preference;
   if(!state.active){$('#threadTitle').textContent=t('New task');showEmpty()}

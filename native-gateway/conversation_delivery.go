@@ -53,7 +53,7 @@ type deliveryQueue struct {
 	completed chan deliveryTurnEvent
 	// Integration installs these before serving HTTP or starting queue work.
 	resolveCwd         func(string) (string, error)
-	resolveAttachments func(context.Context, []string, string, string, bool) ([]workspaceAttachment, error)
+	resolveAttachments func(context.Context, []string, string, string, bool, func() error, string) ([]workspaceAttachment, error)
 }
 
 type deliveryTurn struct {
@@ -91,6 +91,10 @@ func (q *deliveryQueue) signal() {
 }
 
 func (q *deliveryQueue) transaction(edit func(*deliveryQueueState) (bool, error)) error {
+	return q.transactionWithCommit(edit, nil)
+}
+
+func (q *deliveryQueue) transactionWithCommit(edit func(*deliveryQueueState) (bool, error), commit queueFileCommit) error {
 	release, err := lockConversation(q.directory, "write.lock", q.owner.Host, 5*time.Second)
 	if err != nil {
 		return err
@@ -138,7 +142,7 @@ func (q *deliveryQueue) transaction(edit func(*deliveryQueueState) (bool, error)
 	if len(data) > deliveryStoreLimit {
 		return deliveryError("QUEUE_STORAGE_FULL", "Delivery queue storage limit reached")
 	}
-	return writeDesktopFile(path, data)
+	return writeDesktopFileWithCommit(path, data, commit)
 }
 
 func (q *deliveryQueue) recover(state *deliveryQueueState) bool {
@@ -274,6 +278,7 @@ func (q *deliveryQueue) mutate(ctx context.Context, action string, raw json.RawM
 	var receipts []submissionReceipt
 	var added deliveryQueueRecord
 	var edited deliveryQueueEdit
+	var enqueueCommit queueFileCommit
 	switch action {
 	case "edit":
 		var err error
@@ -357,8 +362,9 @@ func (q *deliveryQueue) mutate(ctx context.Context, action string, raw json.RawM
 			for id := range attachmentIDs {
 				ids = append(ids, id)
 			}
-			if _, err := q.resolveAttachments(ctx, ids, cwd, thread, true); err != nil {
-				return deliveryQueueEntry{}, err
+			enqueueCommit = func(publish func() error, stage string) error {
+				_, err := q.resolveAttachments(ctx, ids, cwd, thread, true, publish, stage)
+				return err
 			}
 		}
 		text := ""
@@ -375,7 +381,9 @@ func (q *deliveryQueue) mutate(ctx context.Context, action string, raw json.RawM
 		return deliveryQueueEntry{}, deliveryError("QUEUE_INVALID", "Unsupported queue action")
 	}
 	var result deliveryQueueEntry
-	err := q.transaction(func(state *deliveryQueueState) (bool, error) {
+	// Cleanup takes the attachment lock before reading the queue. The
+	// attachment lock is nonblocking and stays held through the rename.
+	err := q.transactionWithCommit(func(state *deliveryQueueState) (bool, error) {
 		changed := q.recover(state)
 		index := slices.IndexFunc(state.Entries, func(e deliveryQueueRecord) bool { return e.ID == payload.ID })
 		if action == "enqueue" {
@@ -400,6 +408,7 @@ func (q *deliveryQueue) mutate(ctx context.Context, action string, raw json.RawM
 				return false, deliveryError("QUEUE_FULL", "Queue is full")
 			}
 			state.Entries = append(state.Entries, added)
+			edited.commit = enqueueCommit
 			result = added.deliveryQueueEntry
 			return true, nil
 		}
@@ -440,13 +449,6 @@ func (q *deliveryQueue) mutate(ctx context.Context, action string, raw json.RawM
 			if entry.SubmissionStatus != "" {
 				return false, deliveryConflict()
 			}
-			// The attachment lock is nonblocking. Cleanup can hold it while
-			// reading this queue, so binding must never wait for that lock.
-			if edited.bind != nil {
-				if err := edited.bind(); err != nil {
-					return false, err
-				}
-			}
 			entry.Text, entry.Mentions, entry.Params, entry.Claim = edited.Text, edited.Mentions, edited.Params, nil
 		case "reorder":
 			if payload.Direction != -1 && payload.Direction != 1 {
@@ -465,6 +467,11 @@ func (q *deliveryQueue) mutate(ctx context.Context, action string, raw json.RawM
 		}
 		result = entry.deliveryQueueEntry
 		return true, nil
+	}, func(publish func() error, stage string) error {
+		if edited.commit != nil {
+			return edited.commit(publish, stage)
+		}
+		return publish()
 	})
 	if err == nil {
 		q.changed(result.ThreadID)
@@ -475,7 +482,7 @@ func (q *deliveryQueue) mutate(ctx context.Context, action string, raw json.RawM
 
 type deliveryQueueEdit struct {
 	deliveryQueueEntry
-	bind func() error
+	commit queueFileCommit
 }
 
 func (q *deliveryQueue) prepareEdit(ctx context.Context, payload deliveryMutation) (deliveryQueueEdit, error) {
@@ -550,7 +557,7 @@ func (q *deliveryQueue) prepareEdit(ctx context.Context, payload deliveryMutatio
 			cwd = reply.Thread.Cwd
 		}
 		var err error
-		images, err = q.resolveAttachments(ctx, ids, cwd, entry.ThreadID, false)
+		images, err = q.resolveAttachments(ctx, ids, cwd, entry.ThreadID, false, nil, "")
 		if err != nil {
 			return entry, err
 		}
@@ -618,8 +625,8 @@ func (q *deliveryQueue) prepareEdit(ctx context.Context, payload deliveryMutatio
 	}
 	if len(ids) != 0 {
 		threadID := entry.ThreadID
-		entry.bind = func() error {
-			_, err := q.resolveAttachments(ctx, ids, cwd, threadID, true)
+		entry.commit = func(publish func() error, stage string) error {
+			_, err := q.resolveAttachments(ctx, ids, cwd, threadID, true, publish, stage)
 			return err
 		}
 	}

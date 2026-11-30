@@ -65,6 +65,7 @@ try{
   assert.equal(await choice.getAttribute('aria-pressed'),'true');
   await page.locator('#prompt').fill('Immediate steering');await page.locator('#sendButton').click();
   await wait(async()=>(await records()).some(r=>r.method==='turn/steer'));
+  await page.waitForFunction(()=>!document.querySelector('#composer .composer-delivery-choice').disabled);
   await choice.press('Space');
   assert.equal(await choice.innerText(),'Queue');
   assert.equal(await choice.getAttribute('aria-pressed'),'false');

@@ -189,7 +189,7 @@ func runGateway() error {
 	defer func() { <-app.setup.quick.stop() }()
 	app.mux.HandleFunc("GET /api/remote-access/status", app.remoteStatus(w.home))
 	c := newConversation(b, w.privateRoot, app.events.publish)
-	c.delivery.resolveAttachments = w.attachments.resolve
+	c.delivery.resolveAttachments = w.attachments.resolveWithCommit
 	w.developer.protectedAttachments = c.delivery.protectedAttachmentIDs
 	w.developer.terminalGate = &app.terminalGate
 	w.developer.worktreeBusy = w.developer.worktreeUsage(c, func() bool { return app.activeTerminals.Load() != 0 })

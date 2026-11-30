@@ -2,6 +2,8 @@ import { test, expect } from 'bun:test';
 import { mkdtemp, rm, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { Readable } from 'node:stream';
+import { createAttachmentService } from '../../src/server/services/attachments.js';
 import { createDeliveryQueue } from '../../src/server/services/delivery-queue.js';
 import { createDeliveryStore } from '../../src/server/services/delivery-store.js';
 import { createSubmissionService } from '../../src/server/services/submissions.js';
@@ -54,11 +56,12 @@ test('editing a claimed image message keeps captured inputs and binds only newly
   const existing='00000000-0000-4000-8000-000000000004', added='00000000-0000-4000-8000-000000000005';
   const path=(image:string)=>join(e.root,'remote-web-attachments',image,'content.png');
   const resolves:any[]=[];
-  const queue=createDeliveryQueue({...e.opts,resolveAttachments:async(scope:any)=>{
+  const queue=createDeliveryQueue({...e.opts,resolveAttachments:async(scope:any,publish?:()=>Promise<void>)=>{
     resolves.push(scope);
+    await publish?.();
     return {items:[{id:added,name:'Screenshot.png',path:path(added),image:true}]};
   }});e.instances.push(queue);
-  const original=await queue.mutate('enqueue',{id,threadId:'thread-A',text:'',params:{
+  const original=await e.queue.mutate('enqueue',{id,threadId:'thread-A',text:'',params:{
     threadId:'thread-A',cwd:e.root,model:'captured-model',effort:'high',
     input:[{type:'localImage',path:path(existing)},{type:'skill',name:'fixture',path:'/fixture/SKILL.md'}],
   }});
@@ -110,6 +113,63 @@ test('a concurrent text edit prevents a stale image edit from binding attachment
   await expect(stale).rejects.toMatchObject({code:'QUEUE_CONFLICT'});
   expect(bound).toEqual([]);
   expect((await queue.list()).entries[0]).toMatchObject({text:'Text edit',mentions:[]});
+}));
+
+test('queue capacity and publish failures leave existing links intact and new images unbound',()=>fixture(async(e:any)=>{
+  const attachments=createAttachmentService({privateRoot:e.root,home:e.root,browseRoots:[e.root]});
+  const upload=(name:string)=>attachments.upload(Readable.from([Buffer.from('89504e470d0a1a0a','hex')]),{cwd:e.root,name});
+  const retained=await upload('retained.png'), added=await upload('added.png');
+  const scope={cwd:e.root,threadId:'thread-A'};
+  await attachments.resolveInput({...scope,ids:[retained.id],bind:true});
+  const bound=async()=>(await attachments.list({...scope,scope:'conversation'})).items.map(item=>item.id);
+  const queue=createDeliveryQueue({...e.opts,resolveAttachments:attachments.resolveInput});
+  e.instances.push(queue);
+  const entry=await e.enqueue('00000000-0000-4000-8000-000000000003','Old');
+  const edit={id:entry.id,version:entry.version,text:'New',attachmentIds:[added.id]};
+  await createDeliveryStore(e.root).transaction((state:any)=>{
+    const remaining=8*1024*1024-JSON.stringify({...state,revision:state.revision+1,padding:''}).length-40;
+    state.padding='x'.repeat(remaining);
+    return {};
+  });
+  await expect(queue.mutate('edit',edit)).rejects.toThrow('Delivery queue storage limit reached');
+  await expect(queue.mutate('enqueue',{
+    id:'00000000-0000-4000-8000-000000000004',threadId:'thread-A',text:'New',
+    mentions:[{id:added.id,source:'attachment'}],
+    params:{...scope,input:[{type:'text',text:'New'}]},
+  })).rejects.toThrow('Delivery queue storage limit reached');
+  expect((await queue.list()).entries[0]).toMatchObject({version:entry.version,text:'Old',mentions:[]});
+  expect(await bound()).toEqual([retained.id]);
+  await expect(attachments.resolveInput({...scope,ids:[retained.id,added.id],bind:true},async()=>{
+    throw Error('Fixture rename failure');
+  })).rejects.toThrow('Fixture rename failure');
+  expect(await bound()).toEqual([retained.id]);
+}));
+
+test('a stopped gateway recovers attachment links on either side of the queue rename',()=>fixture(async(e:any)=>{
+  const attachments=createAttachmentService({privateRoot:e.root,home:e.root,browseRoots:[e.root]});
+  const scope={cwd:e.root,threadId:'thread-A'};
+  for(const committed of [false,true]){
+    const image=await attachments.upload(Readable.from([Buffer.from('89504e470d0a1a0a','hex')]),{cwd:e.root,name:'restart.png'});
+    const id=committed?'00000000-0000-4000-8000-000000000005':'00000000-0000-4000-8000-000000000004';
+    const child=Bun.spawn([process.execPath,'-e',`
+      import {createDeliveryQueue} from '${import.meta.resolve('../../src/server/services/delivery-queue.js')}';
+      import {createAttachmentService} from '${import.meta.resolve('../../src/server/services/attachments.js')}';
+      const {root,scope,committed,id,image}=JSON.parse(process.argv[1]);
+      const service=createAttachmentService({privateRoot:root,home:root,browseRoots:[root]});
+      const queue=createDeliveryQueue({
+        privateRoot:root,connected:()=>false,submissions:{},
+        resolveAttachments:(input,publish,stage)=>service.resolveInput(input,async()=>{
+          if(committed) await publish();
+          process.exit(42);
+        },stage),
+      });
+      await queue.mutate('enqueue',{id,threadId:scope.threadId,params:{...scope,input:[{type:'text',text:'fixture'}]},mentions:[{id:image,source:'attachment'}]});
+    `,JSON.stringify({root:e.root,scope,committed,id,image:image.id})],{stdout:'ignore',stderr:'inherit'});
+    expect(await child.exited).toBe(42);
+    const linked=(await attachments.list({...scope,scope:'conversation'})).items.some(item=>item.id===image.id);
+    expect(linked).toBe(committed);
+    expect((await e.queue.list()).entries.some((entry:any)=>entry.id===id)).toBe(committed);
+  }
 }));
 
 test('send now uses expectedTurnId steering and cancellation never interrupts the running turn',()=>fixture(async(e:any)=>{

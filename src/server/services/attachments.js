@@ -7,6 +7,7 @@ import {
   rm,
   rename,
   realpath,
+  unlink,
 } from "node:fs/promises";
 import { constants } from "node:fs";
 import { join, extname } from "node:path";
@@ -14,6 +15,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { resolveBrowsePath, isDirectory } from "../files/folders.js";
 import { scheduleOwnerAlive } from "./schedule-store.js";
 import { acquirePrivateLock } from "./private-lock.js";
+import { syncDirectory } from "../config/durability.js";
 export const ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
 const MAX_TOTAL = 200 * 1024 * 1024,
   MAX_COUNT = 1000;
@@ -21,6 +23,9 @@ const validId = (id) =>
   typeof id === "string" &&
   /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(id);
 const threadKey = (id) => createHash("sha256").update(id).digest("hex");
+const queueBindingRecord = '.queue-binding.json';
+const queueStageName = /^(?:\.state-[a-f0-9-]{36}|\.codex-desktop-[0-9]+)$/;
+const linkName = threadId => `thread-${threadKey(threadId)}.json`;
 const raster = (data, name) =>
   /\.(png|jpe?g|gif|webp)$/i.test(name) &&
   ((data
@@ -39,6 +44,7 @@ const raster = (data, name) =>
 const services = new Map();
 export function createAttachmentService(options) {
   const root = join(options.privateRoot, "remote-web-attachments");
+  const queueDirectory = join(options.privateRoot, 'remote-web-delivery');
   if (services.has(root)) return services.get(root);
   let uploading = false;
   async function safeDirectory(path, create = false) {
@@ -60,11 +66,50 @@ export function createAttachmentService(options) {
   const lock = join(root, "upload.lock");
   async function acquireUpload() {
     await safeDirectory(root);
+    let release;
     try {
-      return await acquirePrivateLock(lock, { timeoutMs: 0, legacyOwnerAlive: scheduleOwnerAlive });
+      release = await acquirePrivateLock(lock, { timeoutMs: 0, legacyOwnerAlive: scheduleOwnerAlive });
+      await recoverQueueBinding();
+      return release;
     } catch (error) {
+      if (release) await release();
       if (error.status === 409) error.message = "Another upload or storage operation is in progress";
       throw error;
+    }
+  }
+  async function recoverQueueBinding() {
+    const path = join(root, queueBindingRecord);
+    let record;
+    try { record = JSON.parse(await safeRead(path, 4096)); }
+    catch (error) { if (error.code === 'ENOENT') return; throw error; }
+    const { stage, threadId, ids } = record;
+    if (typeof stage !== 'string' || !queueStageName.test(stage) ||
+        typeof threadId !== 'string' || !threadId || threadId.length > 256 ||
+        !Array.isArray(ids) || !ids.length || ids.length > 20 || !ids.every(validId))
+      throw new Error('Invalid queue attachment recovery record');
+    await safeDirectory(queueDirectory);
+    const staged = join(queueDirectory, stage);
+    let pending = false;
+    try {
+      const info = await lstat(staged);
+      if (!info.isFile() || info.nlink !== 1 || !privateAccess(info, staged)) throw new Error('Unsafe staged delivery queue');
+      pending = true;
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (pending) {
+      for (const id of ids) {
+        try {
+          const dir = await safeDirectory(join(root, id));
+          await unlink(join(dir, linkName(threadId))).catch(error => {
+            if (error.code !== 'ENOENT') throw error;
+          });
+          await syncDirectory(dir);
+        } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      }
+    } else await syncDirectory(queueDirectory);
+    await unlink(path);
+    if (pending) {
+      await syncDirectory(root);
+      await unlink(staged).catch(() => {});
     }
   }
   async function releaseUpload(release) { await release(); }
@@ -121,6 +166,15 @@ export function createAttachmentService(options) {
     } catch (error) {
       if (error.code === "ENOENT") return { items: [] };
       throw error;
+    }
+    if (scope === 'conversation') {
+      const journal = await lstat(join(root, queueBindingRecord)).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (journal) {
+        const release = await acquireUpload();
+        await releaseUpload(release);
+      }
     }
     const items = [];
     for (const entry of (await readdir(root))
@@ -282,7 +336,7 @@ export function createAttachmentService(options) {
       throw error;
     }
   }
-  async function resolveInput({ ids, cwd, threadId, bind = false }) {
+  async function resolveInput({ ids, cwd, threadId, bind = false }, publish, stage) {
     if (typeof bind !== "boolean") throw new Error("Invalid attachment action");
     if (
       !Array.isArray(ids) ||
@@ -307,17 +361,41 @@ export function createAttachmentService(options) {
     }
     // Cleanup uses the same cross-gateway lock. Binding must not race a previewed
     // unbound attachment being removed; revalidate the files after taking it.
-    let bindLock;
-    if (bind) bindLock = await acquireUpload();
+    if (!bind) return { items };
+    const bindLock = await acquireUpload();
+    const created = [];
+    const journal = join(root, queueBindingRecord);
+    let journalWritten = false;
+    let committed = false;
+    const unboundAttachmentIds = [];
     try {
-    if (bind) {
       for (const item of items) { const opened = await file(item.id); await opened.fd.close(); }
+      if (stage) {
+        for (const {id} of items) {
+          try { await lstat(join(root, id, linkName(threadId))); }
+          catch (error) { if (error.code !== 'ENOENT') throw error; unboundAttachmentIds.push(id); }
+        }
+        if (unboundAttachmentIds.length) {
+          await syncDirectory(queueDirectory);
+          const temporary = join(root, `.queue-binding-${randomUUID()}`);
+          const fd = await open(temporary, 'wx', 0o600);
+          try {
+            try { await fd.writeFile(JSON.stringify({ stage, threadId, ids: unboundAttachmentIds })); await fd.sync(); }
+            finally { await fd.close(); }
+            await rename(temporary, journal);
+            journalWritten = true;
+            await syncDirectory(root);
+          } finally { await unlink(temporary).catch(() => {}); }
+        }
+      }
       for (const item of items) {
-        const path = join(root, item.id, `thread-${threadKey(threadId)}.json`);
+        const path = join(root, item.id, linkName(threadId));
         try {
           const fd = await open(path, "wx", 0o600);
+          created.push(path);
           try {
             await fd.writeFile(JSON.stringify({ threadId }));
+            if (journalWritten) await fd.sync();
           } finally {
             await fd.close();
           }
@@ -325,8 +403,32 @@ export function createAttachmentService(options) {
           if (error.code !== "EEXIST") throw error;
         }
       }
+      if (journalWritten) for (const id of unboundAttachmentIds) await syncDirectory(join(root, id));
+      await publish?.();
+      committed = true;
+      if (journalWritten) await syncDirectory(queueDirectory);
+    } catch (error) {
+      if (committed) {
+        committed = false; // Leave the record for recovery after a flush error.
+        throw Object.assign(error, { preserveQueueStage: true });
+      }
+      if (journalWritten) {
+        try { await recoverQueueBinding(); }
+        catch (rollbackError) {
+          throw Object.assign(new AggregateError([error, rollbackError], 'Attachment binding rollback failed'), { preserveQueueStage: true });
+        }
+        throw error;
+      }
+      const rollback = await Promise.allSettled(created.map(path => unlink(path)));
+      const errors = rollback.filter(result => result.status === 'rejected' && result.reason.code !== 'ENOENT');
+      if (errors.length) throw new AggregateError([error, ...errors.map(result => result.reason)], 'Attachment binding rollback failed');
+      throw error;
+    } finally {
+      // After publication the staged file is gone. A leftover record can be
+      // cleared safely the next time the attachment lock is acquired.
+      try { if (journalWritten && committed) await unlink(journal).catch(() => {}); }
+      finally { await releaseUpload(bindLock); }
     }
-    } finally { if (bindLock) await releaseUpload(bindLock); }
     return { items };
   }
   async function preview(id) {
@@ -341,7 +443,7 @@ export function createAttachmentService(options) {
       await opened.fd.close();
     }
   }
-  const service = { list, upload, file, resolveInput, preview };
+  const service = { list, upload, file, resolveInput, preview, recoverQueueBinding };
   services.set(root, service);
   return service;
 }

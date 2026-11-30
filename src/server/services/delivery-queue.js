@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { join, relative, resolve } from 'node:path';
+import { join, relative, resolve, sep } from 'node:path';
 import { createDeliveryStore, scheduleOwner, scheduleOwnerAlive } from './delivery-store.js';
 
 const terminal = entry => ['completed', 'cancelled'].includes(entry.status);
@@ -39,6 +39,16 @@ function editMessage(entry, text, images) {
 export function createDeliveryQueue({ privateRoot, submissions, request, connected, onChange = () => {}, resolveCwd, resolveAttachments, pollMs = 1000 }) {
   const store = createDeliveryStore(privateRoot), owner = scheduleOwner();
   let timer, stopped = true, ticking = false;
+  function queuedAttachmentIds(entry) {
+    const ids = new Set((entry.mentions || []).filter(item => item?.source === 'attachment').map(item => item.id));
+    for (const item of entry.params?.input || []) {
+      if (item?.type !== 'localImage' || typeof item.path !== 'string') continue;
+      const child = relative(join(privateRoot, 'remote-web-attachments'), resolve(item.path));
+      const parts = child.split(sep);
+      if (parts.length === 2 && identity(parts[0])) ids.add(parts[0]);
+    }
+    return ids;
+  }
   async function unresolvedReceipts() {
     // A direct composer submission may have no queue entry. Its journal is
     // nevertheless authoritative for whether this conversation can advance.
@@ -173,18 +183,22 @@ export function createDeliveryQueue({ privateRoot, submissions, request, connect
     if (!['enqueue', 'edit', 'reorder', 'cancel', 'pause', 'resume', 'sendNow'].includes(action)) throw Error('Unsupported queue action');
     const receipts = ['resume', 'sendNow', 'reorder'].includes(action) ? await unresolvedReceipts() : [];
     let edit, attachmentScope;
+    let enqueueScope;
+    if (action === 'enqueue') {
+      if (!identity(payload.id) || typeof payload.threadId !== 'string' || !payload.threadId || payload.threadId.length > 200 || !payload.params || payload.params.threadId !== payload.threadId || !Array.isArray(payload.params.input) || !payload.params.input.length) throw Error('Invalid queued message');
+      if (Buffer.byteLength(JSON.stringify(payload)) > 256 * 1024) throw Error('Queued message is too large');
+      const ids = [...queuedAttachmentIds({...payload, mentions: Array.isArray(payload.mentions) ? payload.mentions : []})];
+      if (ids.length && resolveAttachments) {
+        const cwd = payload.params.cwd || (await request('thread/read', { threadId: payload.threadId, includeTurns: false })).thread?.cwd;
+        enqueueScope = { ids, cwd, threadId: payload.threadId };
+      }
+    }
     if (action === 'edit') {
       const { text, id, version, attachmentIds = [] } = payload;
       if (typeof text !== 'string' || Buffer.byteLength(text) > 128 * 1024 || !Array.isArray(attachmentIds) || attachmentIds.length > 20 || !attachmentIds.every(identity)) throw Error('Invalid queued message edit');
       const entry = (await store.read()).entries.find(item => item.id === id);
       if (!editable(entry, version)) throw conflict();
-      const existing = new Set((entry.mentions || []).filter(item => item.source === 'attachment').map(item => item.id));
-      for (const item of entry.params.input) {
-        if (item.type !== 'localImage' || typeof item.path !== 'string') continue;
-        const path = relative(join(privateRoot, 'remote-web-attachments'), resolve(item.path));
-        const parts = path.split(/[\\/]/);
-        if (parts.length === 2 && identity(parts[0])) existing.add(parts[0]);
-      }
+      const existing = queuedAttachmentIds(entry);
       const ids = [...new Set(attachmentIds)].filter(id => !existing.has(id));
       if (ids.length && (existing.size + ids.length > 20 || !resolveAttachments)) throw Error('Invalid queued message edit');
       let images = [];
@@ -200,17 +214,19 @@ export function createDeliveryQueue({ privateRoot, submissions, request, connect
       }
     }
     let threadId;
-    const result = await store.transaction(async state => {
+    // Cleanup takes the attachment lock before reading the queue. Binding
+    // acquires it without waiting and holds it through the queue rename.
+    const commit = (publish, stage) => attachmentScope ? resolveAttachments({ ...attachmentScope, bind: true }, publish, stage) : publish();
+    const result = await store.transaction(state => {
       recover(state);
       if (action === 'enqueue') {
-        if (!identity(payload.id) || typeof payload.threadId !== 'string' || !payload.threadId || payload.threadId.length > 200 || !payload.params || payload.params.threadId !== payload.threadId || !Array.isArray(payload.params.input) || !payload.params.input.length) throw Error('Invalid queued message');
-        if (Buffer.byteLength(JSON.stringify(payload)) > 256 * 1024) throw Error('Queued message is too large');
         const fingerprint = digest({ threadId: payload.threadId, params: payload.params, text: payload.text, mentions: payload.mentions });
         const previous = state.entries.find(entry => entry.id === payload.id);
         if (previous) { if (previous.fingerprint !== fingerprint) throw conflict(); return { value: copy(previous), changed: false }; }
         if (state.entries.filter(entry => !terminal(entry) && entry.threadId === payload.threadId).length >= 20 || state.entries.filter(entry => !terminal(entry)).length >= 200) throw Error('Queue is full');
         const params = structuredClone(payload.params);
         if (resolveCwd && params.cwd) params.cwd = resolveCwd(params.cwd);
+        attachmentScope = enqueueScope;
         const entry = { id: payload.id, threadId: payload.threadId, params, text: String(payload.text || ''), mentions: Array.isArray(payload.mentions) ? structuredClone(payload.mentions) : [], status: payload.paused === true ? 'paused' : 'queued', owner, version: 1, fingerprint, createdAt: Date.now(), updatedAt: Date.now() };
         state.entries.push(entry); threadId = entry.threadId; return { value: copy(entry) };
       }
@@ -228,9 +244,6 @@ export function createDeliveryQueue({ privateRoot, submissions, request, connect
       }
       if (action === 'edit') {
         if (!editable(entry, payload.version)) throw conflict();
-        // Binding takes the attachment lock without waiting. Cleanup can hold
-        // that lock while reading the queue, so waiting here would deadlock.
-        if (attachmentScope) await resolveAttachments({ ...attachmentScope, bind: true });
         Object.assign(entry, edit);
         delete entry.claim;
       }
@@ -241,7 +254,7 @@ export function createDeliveryQueue({ privateRoot, submissions, request, connect
         const a = state.entries.indexOf(entry), b = state.entries.indexOf(other); [state.entries[a], state.entries[b]] = [state.entries[b], state.entries[a]]; other.version++;
       }
       entry.version++; entry.updatedAt = Date.now(); return { value: copy(entry) };
-    });
+    }, commit);
     changed(threadId); void tick().catch(() => {}); return publicEntry(result);
   }
   async function pauseOwned() {
@@ -259,12 +272,7 @@ export function createDeliveryQueue({ privateRoot, submissions, request, connect
     async protectedAttachmentIds() {
       const state = await store.read(), ids = new Set();
       for (const entry of state.entries.filter(entry => !terminal(entry))) {
-        for (const item of entry.mentions || []) if (item.source === 'attachment') ids.add(item.id);
-        for (const input of entry.params?.input || []) {
-          if (input.type !== 'localImage' || typeof input.path !== 'string') continue;
-          const child = relative(join(privateRoot, 'remote-web-attachments'), resolve(input.path)), parts = child.split('/');
-          if (!child.startsWith('..') && parts.length === 2 && identity(parts[0])) ids.add(parts[0]);
-        }
+        for (const id of queuedAttachmentIds(entry)) ids.add(id);
       }
       return ids;
     },
