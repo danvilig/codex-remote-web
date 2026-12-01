@@ -78,7 +78,7 @@ export function createDeliveryStore(privateRoot) {
       throw error;
     }
   }
-  async function transaction(change) {
+  async function transaction(change, commit = publish => publish()) {
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const stat = await lstat(directory);
     if (
@@ -100,19 +100,23 @@ export function createDeliveryStore(privateRoot) {
         const data = JSON.stringify(state);
         if (Buffer.byteLength(data) > 8 * 1024 * 1024)
           throw new Error('Delivery queue storage limit reached');
-        const temporary = join(directory, `.state-${token}`),
-          fd = await open(temporary, 'wx', 0o600);
+        const temporary = join(directory, `.state-${token}`);
+        const fd = await open(temporary, 'wx', 0o600);
+        let preserveStage = false;
         try {
-          await fd.writeFile(data);
-          await fd.sync();
-        } finally {
-          await fd.close();
-        }
-        try {
-          await rename(temporary, file);
+          try {
+            await fd.writeFile(data);
+            await fd.sync();
+          } finally {
+            await fd.close();
+          }
+          await commit(() => rename(temporary, file), `.state-${token}`);
           await syncDirectory(directory);
+        } catch (error) {
+          preserveStage = error?.preserveQueueStage === true;
+          throw error;
         } finally {
-          await unlink(temporary).catch(() => {});
+          if (!preserveStage) await unlink(temporary).catch(() => {});
         }
       }
       return result.value;

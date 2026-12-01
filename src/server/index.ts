@@ -14,7 +14,7 @@ import { createHttpHandler } from './http/router.ts';
 import { applicationRoot, standalone } from "./config/paths.js";
 import { name as packageName, version as packageVersion } from "../../package.json";
 import { existsSync } from "node:fs";
-import { join, relative, resolve, delimiter, sep } from "node:path";
+import { join, relative, resolve, delimiter } from "node:path";
 import { createAppServerBridge } from "./bridge/app-server.ts";
 import { createServer, type ServerResponse } from "node:http";
 import { networkInterfaces, homedir, tmpdir } from "node:os";
@@ -90,7 +90,7 @@ const sideChats = createSideChatService({request,resolveCwd:(value: string) => {
 const scheduler = createScheduler({ request, privateRoot: privateCodexRoot, browseRoots, home: homeDir, connected: () => connected });
 const submissions = createSubmissionService({ privateRoot: privateCodexRoot, request, connected: () => connected, onChange: receipt => broadcast({ type: 'submission/changed', receipt: { id: receipt.id, threadId: receipt.threadId, status: receipt.status, updatedAt: receipt.updatedAt } }) });
 const queueAttachments = createAttachmentService({ privateRoot: privateCodexRoot, home: homeDir, browseRoots });
-const deliveryQueue = createDeliveryQueue({ privateRoot: privateCodexRoot, submissions, request, connected: () => connected, onChange: broadcast, resolveCwd: (value: string) => { const cwd = resolveBrowsePath(value, browseRoots, homeDir); if (!isDirectory(cwd)) throw new Error('Invalid project'); return cwd; } });
+const deliveryQueue = createDeliveryQueue({ privateRoot: privateCodexRoot, submissions, request, connected: () => connected, onChange: broadcast, resolveAttachments: queueAttachments.resolveInput, resolveCwd: (value: string) => { const cwd = resolveBrowsePath(value, browseRoots, homeDir); if (!isDirectory(cwd)) throw new Error('Invalid project'); return cwd; } });
 const developerTools = createDeveloperTools({ privateRoot: privateCodexRoot, browseRoots, home: homeDir, request, protectedAttachmentIds: () => deliveryQueue.protectedAttachmentIds(), isWorktreeBusy: createWorktreeUsageCheck({ connected: () => connected, terminalCount: () => terminalSessions.size, queue: deliveryQueue, scheduler, request }) });
 const accountLoader = createAccountIdentityLoader(async (refresh) => {
   const account = await request("account/read", { refreshToken: refresh });
@@ -191,24 +191,7 @@ async function dispatchBrowserMessage(message: any) {
       if (message.method === 'host/requests/list') result = { data: serverRequests.list() };
       else if (message.method === 'host/thread/live') result = await readLiveThread(params.threadId);
       else if (message.method === 'host/delivery/list') result = await deliveryQueue.list(params.threadId);
-      else if (message.method === 'host/delivery/mutate') {
-        if (params.action === 'enqueue') {
-          const entry = params.payload;
-          const ids = new Set<string>((entry?.mentions || []).filter((mention: any) => mention.source === 'attachment').map((mention: any) => mention.id));
-          for (const input of entry?.params?.input || []) {
-            if (input.type !== 'localImage' || typeof input.path !== 'string') continue;
-            const child = relative(join(privateCodexRoot, 'remote-web-attachments'), resolve(input.path));
-            if (!child.startsWith('..') && child.split(sep).length === 2) ids.add(child.split(sep)[0]);
-          }
-          if (ids.size) {
-            const cwd = entry.params?.cwd || (await request('thread/read', { threadId: entry.threadId, includeTurns: false })).thread?.cwd;
-            // Binding is serialized with cleanup before queue persistence. The
-            // permanent thread link protects the upload even across gateways.
-            await queueAttachments.resolveInput({ ids: [...ids], cwd, threadId: entry.threadId, bind: true });
-          }
-        }
-        result = await deliveryQueue.mutate(params.action, params.payload);
-      }
+      else if (message.method === 'host/delivery/mutate') result = await deliveryQueue.mutate(params.action, params.payload);
       else if (message.method === 'host/submissions/get') result = await submissions.get(params.id);
       else if (message.method === 'host/submissions/list') result = { data: (await submissions.list({ threadId: params.threadId })).filter((receipt: any) => ['prepared', 'dispatching', 'unknown'].includes(receipt.status)) };
       else if (message.method === 'host/submissions/reconcile') result = await submissions.reconcile(params.id);

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -108,6 +109,158 @@ func TestWorkspaceAttachmentsLifecycle(t *testing.T) {
 	}
 	if response := get("/file", byID); response.Code != 400 {
 		t.Fatalf("public metadata accepted: %d %s", response.Code, response.Body)
+	}
+}
+
+func TestQueueEditBindsImagesInCapturedProject(t *testing.T) {
+	s, project, _ := workspaceFixture(t)
+	mux := http.NewServeMux()
+	s.register(mux)
+	upload := func(cwd, name string, body []byte) workspaceAttachment {
+		t.Helper()
+		response := attachmentFixtureRequest(mux, "POST", "/api/attachments/upload", url.Values{"cwd": {cwd}, "name": {name}}, body, "application/octet-stream", "http://127.0.0.1:1337")
+		var item workspaceAttachment
+		if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &item) != nil {
+			t.Fatalf("fixture upload: %d %s", response.Code, response.Body)
+		}
+		return item
+	}
+	png := []byte{137, 80, 78, 71, 13, 10, 26, 10}
+	original := upload(project, "Original.png", png)
+	added := upload(project, "Added.png", png)
+	other := upload(s.home, "Other.png", png)
+	note := upload(project, "note.txt", []byte("notes"))
+	q := newConversation(new(bridge), s.privateRoot, nil).delivery
+	q.resolveCwd = func(cwd string) (string, error) {
+		_, real, err := s.browse(cwd)
+		return real, err
+	}
+	q.resolveAttachments = s.attachments.resolveWithCommit
+	path := func(item workspaceAttachment) string {
+		return filepath.Join(s.attachments.path, item.ID, attachmentContentName(item.Name))
+	}
+	entry, err := q.mutate(t.Context(), "enqueue", conversationObject(map[string]any{
+		"id": testSubmission, "threadId": "fixture-thread", "text": "",
+		"params": map[string]any{"threadId": "fixture-thread", "cwd": project, "model": "fixture", "input": []map[string]string{
+			{"type": "localImage", "path": path(original)},
+			{"type": "skill", "name": "fixture", "path": filepath.Join(project, "SKILL.md")},
+		}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.transaction(func(state *deliveryQueueState) (bool, error) {
+		state.Entries[0].Claim = &q.owner
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	edit := func(version int, ids ...string) (deliveryQueueEntry, error) {
+		return q.mutate(t.Context(), "edit", conversationObject(map[string]any{"id": entry.ID, "version": version, "text": "Added context", "attachmentIds": ids}))
+	}
+	for _, rejected := range []workspaceAttachment{other, note} {
+		if _, err := edit(entry.Version, rejected.ID); err == nil {
+			t.Fatalf("invalid image %s accepted", rejected.Name)
+		}
+		if _, err := os.Stat(filepath.Join(s.attachments.path, rejected.ID, attachmentLinkName(entry.ThreadID))); !os.IsNotExist(err) {
+			t.Fatalf("invalid image %s was bound: %v", rejected.Name, err)
+		}
+	}
+	updated, err := edit(entry.Version, original.ID, added.ID, added.ID)
+	var saved struct {
+		Model string
+		Input []struct{ Type, Path, Text string }
+	}
+	if err != nil || json.Unmarshal(updated.Params, &saved) != nil || updated.Version != entry.Version+1 || saved.Model != "fixture" || len(saved.Input) != 4 ||
+		saved.Input[0].Text != "Added context\nAttached file \"Added.png\": "+path(added) || saved.Input[1].Path != path(original) || saved.Input[2].Type != "skill" || saved.Input[3].Path != path(added) {
+		t.Fatalf("queue edit lost captured parameters: %+v %v", saved, err)
+	}
+	if _, err := os.Stat(filepath.Join(s.attachments.path, added.ID, attachmentLinkName(entry.ThreadID))); err != nil {
+		t.Fatal(err)
+	}
+	if claimed, err := q.updateClaim(entry.ID, func(*deliveryQueueRecord) bool { return true }); err != nil || claimed != nil {
+		t.Fatalf("pre-edit dispatch claim retained: %v %v", claimed, err)
+	}
+	if _, err := edit(entry.Version); !conversationErrorIs(err, "QUEUE_CONFLICT") {
+		t.Fatalf("stale edit lost compare-and-swap protection: %v", err)
+	}
+	staleImage := upload(project, "Stale.png", png)
+	q.resolveAttachments = func(ctx context.Context, ids []string, cwd, thread string, bind bool, publish func() error, stage string) ([]workspaceAttachment, error) {
+		items, err := s.attachments.resolveWithCommit(ctx, ids, cwd, thread, bind, publish, stage)
+		if err == nil && !bind {
+			_, err = q.mutate(ctx, "edit", conversationObject(map[string]any{
+				"id": entry.ID, "version": updated.Version, "text": "Concurrent text edit",
+			}))
+		}
+		return items, err
+	}
+	if _, err := edit(updated.Version, staleImage.ID); !conversationErrorIs(err, "QUEUE_CONFLICT") {
+		t.Fatalf("concurrent image edit was accepted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.attachments.path, staleImage.ID, attachmentLinkName(entry.ThreadID))); !os.IsNotExist(err) {
+		t.Fatalf("stale image was bound: %v", err)
+	}
+
+	q.resolveAttachments = s.attachments.resolveWithCommit
+	var currentVersion int
+	if err := q.transaction(func(state *deliveryQueueState) (bool, error) {
+		currentVersion = state.Entries[0].Version
+		filler := deliveryQueueRecord{deliveryQueueEntry: deliveryQueueEntry{
+			ID: "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa", ThreadID: "fixture-capacity", Status: "paused",
+			Params: conversationObject(""),
+		}}
+		state.Entries = append(state.Entries, filler)
+		data, err := json.Marshal(state)
+		state.Entries[1].Params = conversationObject(strings.Repeat("x", deliveryStoreLimit-len(data)-40))
+		return true, err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := edit(currentVersion, staleImage.ID); !conversationErrorIs(err, "QUEUE_STORAGE_FULL") {
+		t.Fatalf("expected storage limit error, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.attachments.path, staleImage.ID, attachmentLinkName(entry.ThreadID))); !os.IsNotExist(err) {
+		t.Fatalf("image was bound despite a full queue: %v", err)
+	}
+
+	publishError := errors.New("fixture rename failure")
+	_, err = s.attachments.resolveWithCommit(t.Context(), []string{added.ID, staleImage.ID}, project, entry.ThreadID, true, func() error { return publishError }, "")
+	if !errors.Is(err, publishError) {
+		t.Fatalf("expected publish failure, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.attachments.path, staleImage.ID, attachmentLinkName(entry.ThreadID))); !os.IsNotExist(err) {
+		t.Fatalf("rollback left the new link: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.attachments.path, added.ID, attachmentLinkName(entry.ThreadID))); err != nil {
+		t.Fatalf("rollback lost the existing link: %v", err)
+	}
+	// Both gateway implementations recognize the same staged filename and
+	// attachment recovery record after the process exits.
+	for _, committed := range []bool{false, true} {
+		image := upload(project, "Restart.png", png)
+		stage := ".state-aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"
+		journalPath := filepath.Join(s.attachments.path, queueBindingRecord)
+		linkPath := filepath.Join(s.attachments.path, image.ID, attachmentLinkName(entry.ThreadID))
+		if !committed {
+			if err := os.WriteFile(filepath.Join(q.directory, stage), []byte("{}"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writeDesktopJSON(journalPath, queueBindingJournal{Stage: stage, ThreadID: entry.ThreadID, IDs: []string{image.ID}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeDesktopJSON(linkPath, workspaceAttachmentLink{ThreadID: entry.ThreadID}); err != nil {
+			t.Fatal(err)
+		}
+		response := workspaceRequest(mux, "GET", "/api/attachments", url.Values{
+			"cwd": {project}, "scope": {"conversation"}, "threadId": {entry.ThreadID},
+		}, "", "")
+		if response.Code != 200 || strings.Contains(response.Body.String(), image.ID) != committed {
+			t.Fatalf("unexpected recovery result, committed=%v: %d %s", committed, response.Code, response.Body)
+		}
+		if _, err := os.Stat(journalPath); !os.IsNotExist(err) {
+			t.Fatalf("recovery journal not cleared: %v", err)
+		}
 	}
 }
 

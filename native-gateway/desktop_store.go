@@ -133,6 +133,12 @@ func readDesktopJSON(path string, dest any) (bool, error) {
 }
 
 func writeDesktopFile(path string, data []byte) error {
+	return writeDesktopFileWithCommit(path, data, nil)
+}
+
+type queueFileCommit func(publish func() error, stage string) error
+
+func writeDesktopFileWithCommit(path string, data []byte, commit queueFileCommit) error {
 	directory := filepath.Dir(path)
 	root, err := os.OpenRoot(directory)
 	if err != nil {
@@ -143,7 +149,12 @@ func writeDesktopFile(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
+	preserveStage := false
+	defer func() {
+		if !preserveStage {
+			_ = os.Remove(file.Name())
+		}
+	}()
 	defer file.Close()
 	if _, err := file.Write(data); err != nil {
 		return err
@@ -156,7 +167,16 @@ func writeDesktopFile(path string, data []byte) error {
 	}
 	// On Windows Root.Rename can replace a file while existing readers
 	// finish reading its old contents through handles that share deletion.
-	if err := root.Rename(filepath.Base(file.Name()), filepath.Base(path)); err != nil {
+	publish := func() error {
+		return root.Rename(filepath.Base(file.Name()), filepath.Base(path))
+	}
+	if commit == nil {
+		if err := publish(); err != nil {
+			return err
+		}
+	} else if err := commit(publish, filepath.Base(file.Name())); err != nil {
+		var pending *queueBindingRecoveryError
+		preserveStage = errors.As(err, &pending)
 		return err
 	}
 	return syncDesktopDirectory(directory)

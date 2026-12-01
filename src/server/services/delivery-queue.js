@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { join, relative, resolve } from 'node:path';
+import { join, relative, resolve, sep } from 'node:path';
 import { createDeliveryStore, scheduleOwner, scheduleOwnerAlive } from './delivery-store.js';
 
 const terminal = entry => ['completed', 'cancelled'].includes(entry.status);
@@ -10,13 +10,45 @@ const digest = value => createHash('sha256').update(JSON.stringify(value)).diges
 const identity = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 const copy = entry => entry && structuredClone(entry);
 const publicEntry = entry => { if (!entry) return entry; const { owner, claim, fingerprint, ...value } = entry; return copy(value); };
+const editable = (entry, version) => entry && entry.version === version && !terminal(entry) && !['sending', 'unknown'].includes(entry.status) && !entry.submissionStatus;
+
+function editMessage(entry, text, images) {
+  const input = structuredClone(entry.params.input), mentions = structuredClone(entry.mentions || []);
+  const firstIndex = input.findIndex(item => item.type === 'text');
+  const first = input[firstIndex], old = entry.text.trim();
+  const original = first?.text || '';
+  if (old && original !== old && !original.startsWith(old + '\n')) throw Error('This message cannot be edited safely');
+  const previousSuffix = original.slice(old.length).replace(/^\n/, '');
+  const next = [text.trim(), previousSuffix, ...images.map(image => `Attached file ${JSON.stringify(image.name)}: ${image.path}`)].filter(Boolean).join('\n');
+  if (next !== original && first?.text_elements?.length) throw Error('This message cannot be edited safely');
+  if (next && first) first.text = next;
+  else if (next) input.unshift({ type: 'text', text: next, text_elements: [] });
+  else if (first) input.splice(firstIndex, 1);
+  for (const image of images) {
+    input.push({ type: 'localImage', path: image.path });
+    mentions.push({ id: image.id, source: 'attachment', title: image.name, icon: 'image' });
+  }
+  const params = { ...entry.params, input };
+  if (!input.length || Buffer.byteLength(JSON.stringify({ text, mentions, params })) > 256 * 1024) throw Error('Invalid queued message edit');
+  return { text, params, mentions };
+}
 
 // This lock coordinates local gateways, not an independent Desktop process.
 // Native turn/start has no expected-idle precondition; check immediately before
 // submission, and never replay a request whose acceptance is uncertain.
-export function createDeliveryQueue({ privateRoot, submissions, request, connected, onChange = () => {}, resolveCwd, pollMs = 1000 }) {
+export function createDeliveryQueue({ privateRoot, submissions, request, connected, onChange = () => {}, resolveCwd, resolveAttachments, pollMs = 1000 }) {
   const store = createDeliveryStore(privateRoot), owner = scheduleOwner();
   let timer, stopped = true, ticking = false;
+  function queuedAttachmentIds(entry) {
+    const ids = new Set((entry.mentions || []).filter(item => item?.source === 'attachment').map(item => item.id));
+    for (const item of entry.params?.input || []) {
+      if (item?.type !== 'localImage' || typeof item.path !== 'string') continue;
+      const child = relative(join(privateRoot, 'remote-web-attachments'), resolve(item.path));
+      const parts = child.split(sep);
+      if (parts.length === 2 && identity(parts[0])) ids.add(parts[0]);
+    }
+    return ids;
+  }
   async function unresolvedReceipts() {
     // A direct composer submission may have no queue entry. Its journal is
     // nevertheless authoritative for whether this conversation can advance.
@@ -150,23 +182,56 @@ export function createDeliveryQueue({ privateRoot, submissions, request, connect
     if (typeof action === 'object') { payload = action.payload || action; action = action.action; }
     if (!['enqueue', 'edit', 'reorder', 'cancel', 'pause', 'resume', 'sendNow'].includes(action)) throw Error('Unsupported queue action');
     const receipts = ['resume', 'sendNow', 'reorder'].includes(action) ? await unresolvedReceipts() : [];
+    let edit, attachmentScope;
+    let enqueueScope;
+    if (action === 'enqueue') {
+      if (!identity(payload.id) || typeof payload.threadId !== 'string' || !payload.threadId || payload.threadId.length > 200 || !payload.params || payload.params.threadId !== payload.threadId || !Array.isArray(payload.params.input) || !payload.params.input.length) throw Error('Invalid queued message');
+      if (Buffer.byteLength(JSON.stringify(payload)) > 256 * 1024) throw Error('Queued message is too large');
+      const ids = [...queuedAttachmentIds({...payload, mentions: Array.isArray(payload.mentions) ? payload.mentions : []})];
+      if (ids.length && resolveAttachments) {
+        const cwd = payload.params.cwd || (await request('thread/read', { threadId: payload.threadId, includeTurns: false })).thread?.cwd;
+        enqueueScope = { ids, cwd, threadId: payload.threadId };
+      }
+    }
+    if (action === 'edit') {
+      const { text, id, version, attachmentIds = [] } = payload;
+      if (typeof text !== 'string' || Buffer.byteLength(text) > 128 * 1024 || !Array.isArray(attachmentIds) || attachmentIds.length > 20 || !attachmentIds.every(identity)) throw Error('Invalid queued message edit');
+      const entry = (await store.read()).entries.find(item => item.id === id);
+      if (!editable(entry, version)) throw conflict();
+      const existing = queuedAttachmentIds(entry);
+      const ids = [...new Set(attachmentIds)].filter(id => !existing.has(id));
+      if (ids.length && (existing.size + ids.length > 20 || !resolveAttachments)) throw Error('Invalid queued message edit');
+      let images = [];
+      if (ids.length) {
+        const cwd = entry.params.cwd || (await request('thread/read', { threadId: entry.threadId, includeTurns: false })).thread?.cwd;
+        const scope = { ids, cwd, threadId: entry.threadId };
+        ({ items: images } = await resolveAttachments(scope));
+        if (images.length !== ids.length || images.some(item => !item.image)) throw Error('Queued attachments must be images');
+        edit = editMessage(entry, text, images);
+        attachmentScope = scope;
+      } else {
+        edit = editMessage(entry, text, images);
+      }
+    }
     let threadId;
+    // Cleanup takes the attachment lock before reading the queue. Binding
+    // acquires it without waiting and holds it through the queue rename.
+    const commit = (publish, stage) => attachmentScope ? resolveAttachments({ ...attachmentScope, bind: true }, publish, stage) : publish();
     const result = await store.transaction(state => {
       recover(state);
       if (action === 'enqueue') {
-        if (!identity(payload.id) || typeof payload.threadId !== 'string' || !payload.threadId || payload.threadId.length > 200 || !payload.params || payload.params.threadId !== payload.threadId || !Array.isArray(payload.params.input) || !payload.params.input.length) throw Error('Invalid queued message');
-        if (Buffer.byteLength(JSON.stringify(payload)) > 256 * 1024) throw Error('Queued message is too large');
         const fingerprint = digest({ threadId: payload.threadId, params: payload.params, text: payload.text, mentions: payload.mentions });
         const previous = state.entries.find(entry => entry.id === payload.id);
         if (previous) { if (previous.fingerprint !== fingerprint) throw conflict(); return { value: copy(previous), changed: false }; }
         if (state.entries.filter(entry => !terminal(entry) && entry.threadId === payload.threadId).length >= 20 || state.entries.filter(entry => !terminal(entry)).length >= 200) throw Error('Queue is full');
         const params = structuredClone(payload.params);
         if (resolveCwd && params.cwd) params.cwd = resolveCwd(params.cwd);
+        attachmentScope = enqueueScope;
         const entry = { id: payload.id, threadId: payload.threadId, params, text: String(payload.text || ''), mentions: Array.isArray(payload.mentions) ? structuredClone(payload.mentions) : [], status: payload.paused === true ? 'paused' : 'queued', owner, version: 1, fingerprint, createdAt: Date.now(), updatedAt: Date.now() };
         state.entries.push(entry); threadId = entry.threadId; return { value: copy(entry) };
       }
       const entry = state.entries.find(item => item.id === payload.id);
-      if (!entry || entry.version !== payload.version || terminal(entry) || (entry.claim && !['cancel','pause'].includes(action)) || ['sending', 'unknown'].includes(entry.status)) throw conflict();
+      if (!entry || entry.version !== payload.version || terminal(entry) || (entry.claim && !['cancel', 'pause', 'edit'].includes(action)) || ['sending', 'unknown'].includes(entry.status)) throw conflict();
       threadId = entry.threadId;
       if (['resume', 'sendNow', 'reorder'].includes(action) && threadBlocked(state, entry.threadId, receipts, entry.id)) throw blocked();
       if (action === 'cancel') { entry.status = 'cancelled'; delete entry.claim; }
@@ -178,10 +243,9 @@ export function createDeliveryQueue({ privateRoot, submissions, request, connect
         if (entry.sendNow) { state.entries = state.entries.filter(item => item !== entry); const first = state.entries.findIndex(item => item.threadId === entry.threadId && !terminal(item)); state.entries.splice(first < 0 ? state.entries.length : first, 0, entry); }
       }
       if (action === 'edit') {
-        if (typeof payload.text !== 'string' || !payload.text.trim() || Buffer.byteLength(payload.text) > 128 * 1024 || entry.submissionStatus) throw Error('Invalid queued message edit');
-        const old = entry.text.trim(), first = entry.params.input.find(item => item.type === 'text');
-        if (!first || (old && !first.text.startsWith(old))) throw Error('This message cannot be edited safely');
-        first.text = payload.text.trim() + first.text.slice(old.length); entry.text = payload.text;
+        if (!editable(entry, payload.version)) throw conflict();
+        Object.assign(entry, edit);
+        delete entry.claim;
       }
       if (action === 'reorder') {
         if (![-1, 1].includes(payload.direction)) throw Error('Invalid queue order');
@@ -190,7 +254,7 @@ export function createDeliveryQueue({ privateRoot, submissions, request, connect
         const a = state.entries.indexOf(entry), b = state.entries.indexOf(other); [state.entries[a], state.entries[b]] = [state.entries[b], state.entries[a]]; other.version++;
       }
       entry.version++; entry.updatedAt = Date.now(); return { value: copy(entry) };
-    });
+    }, commit);
     changed(threadId); void tick().catch(() => {}); return publicEntry(result);
   }
   async function pauseOwned() {
@@ -208,12 +272,7 @@ export function createDeliveryQueue({ privateRoot, submissions, request, connect
     async protectedAttachmentIds() {
       const state = await store.read(), ids = new Set();
       for (const entry of state.entries.filter(entry => !terminal(entry))) {
-        for (const item of entry.mentions || []) if (item.source === 'attachment') ids.add(item.id);
-        for (const input of entry.params?.input || []) {
-          if (input.type !== 'localImage' || typeof input.path !== 'string') continue;
-          const child = relative(join(privateRoot, 'remote-web-attachments'), resolve(input.path)), parts = child.split('/');
-          if (!child.startsWith('..') && parts.length === 2 && identity(parts[0])) ids.add(parts[0]);
-        }
+        for (const id of queuedAttachmentIds(entry)) ids.add(id);
       }
       return ids;
     },
