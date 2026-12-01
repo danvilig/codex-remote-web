@@ -9,6 +9,7 @@ import { resolveBrowsePath } from '../files/folders.js';
 import { listWorktrees } from './storage.js';
 import { scheduleOwnerAlive } from './schedule-store.js';
 import { acquirePrivateLock } from './private-lock.js';
+import { createAttachmentService } from './attachments.js';
 
 const exec = promisify(execFile), hash = value => createHash('sha256').update(value).digest('hex');
 const fail = (code, status = 400) => Object.assign(new Error(code), { code, status });
@@ -169,7 +170,10 @@ export function createDeveloperTools(options) {
     const directoryPath = join(options.privateRoot, 'remote-web-attachments');
     try { directory(directoryPath, false, true); } catch (error) { if (error.code === 'ENOENT') return callback(); throw error; }
     const release = await acquirePrivateLock(join(directoryPath, 'upload.lock'), { timeoutMs: 0, legacyOwnerAlive: scheduleOwnerAlive });
-    try { return await callback(); }
+    try {
+      await createAttachmentService(options).recoverQueueBinding();
+      return await callback();
+    }
     finally { await release(); }
   }
 
