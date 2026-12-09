@@ -1,12 +1,15 @@
 # Codex Remote Web
 
-**English** | [简体中文](README-zh.md)
-
 **Bring your local Codex workspace online. Keep building from your computer, tablet, or phone.**
 
-A self-hosted browser workspace using **Cloudflare Tunnel**. Choose a WebUI password or Cloudflare Access for remote sign-in, then continue conversations, follow tool activity, handle approvals, and edit project files from another device. WebUI password sign-in does not require a Cloudflare Zero Trust organization. Cloudflare Access email verification does.
+[![Latest release including prereleases](https://img.shields.io/github/v/release/danvilig/codex-remote-web?include_prereleases&label=release)](https://github.com/danvilig/codex-remote-web/releases)
+[![Verify on main](https://github.com/danvilig/codex-remote-web/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/danvilig/codex-remote-web/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
+[![MIT license](https://img.shields.io/github/license/danvilig/codex-remote-web)](LICENSE)
+[![Platforms: macOS, Windows, Linux](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-475569)](docs/deployment/PLATFORMS.md)
 
-> **0.2.1 Beta.1 candidate:** This branch prepares **0.2.1-beta.1** with faster conversation loading and desktop/mobile workspace improvements. See the [0.2.1 Beta.1 release notes](docs/releases/0.2.1-beta.1.md).
+[Downloads](https://github.com/danvilig/codex-remote-web/releases) · [Quick start](#quick-start) · [Report an issue](https://github.com/danvilig/codex-remote-web/issues/new/choose) · [简体中文](README-zh.md)
+
+A self-hosted browser workspace using **Cloudflare Tunnel**. Choose a WebUI password or Cloudflare Access for remote sign-in, then continue conversations, follow tool activity, handle approvals, and edit project files from another device. WebUI password sign-in does not require a Cloudflare Zero Trust organization. Cloudflare Access email verification does.
 
 ## Highlights
 
@@ -87,7 +90,7 @@ Desktop packages are unsigned. Review the checksum and source, and use your syst
 
 ### Portable CLI packages
 
-The following examples target **0.2.1-beta.1** portable packages. Use the package name and version matching your download; candidate builds are available as CI artifacts until the release is published. They run in a terminal; close it or press Ctrl+C to stop the gateway.
+The following examples use the **0.2.1-beta.1** portable packages. Use the filename and version matching your download. To stop the gateway, press Ctrl+C or close its terminal.
 ```sh
 archive=codex-remote-web-0.2.1-beta.1-linux-x64.tar.gz
 # For arm64 use codex-remote-web-0.2.1-beta.1-linux-arm64.tar.gz

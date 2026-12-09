@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Update DOMPurify to 3.5.0 and ws to 8.23.1 to address current security advisories; keep packaged dependency notices and archive version checks in sync.
+
 ## 0.2.1-beta.1
 
 - Open long conversations in pages, preload pinned chats, and retain in-progress responses across chat switches. Cache versioned frontend assets for repeat visits.
