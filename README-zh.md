@@ -1,12 +1,15 @@
 # Codex Remote Web
 
-[English](README.md) | **简体中文**
-
 **把本机 Codex 工作区连接到公网，在电脑、平板和手机上继续开发。**
 
-使用 **Cloudflare Tunnel + Access** 的自托管浏览器工作区：通过网页配置远程访问，在其他设备上继续会话、查看工具进度、处理审批和编辑项目文件。
+[![最新发布（含预发布）](https://img.shields.io/github/v/release/danvilig/codex-remote-web?include_prereleases&label=release)](https://github.com/danvilig/codex-remote-web/releases)
+[![main 分支 Verify 状态](https://github.com/danvilig/codex-remote-web/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/danvilig/codex-remote-web/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
+[![MIT 许可证](https://img.shields.io/github/license/danvilig/codex-remote-web)](LICENSE)
+[![支持平台：macOS、Windows、Linux](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-475569)](docs/deployment/PLATFORMS.md)
 
-> **0.2.1 Beta.1 候选说明：** 当前分支准备 **0.2.1-beta.1**，改进会话加载速度及桌面和移动端工作区。详见 [0.2.1 Beta.1 发布说明](docs/releases/0.2.1-beta.1.md)。
+[下载安装包](https://github.com/danvilig/codex-remote-web/releases) · [快速开始](#快速开始) · [反馈问题](https://github.com/danvilig/codex-remote-web/issues/new/choose) · [English](README.md)
+
+使用 **Cloudflare Tunnel + Access** 的自托管浏览器工作区：通过网页配置远程访问，在其他设备上继续会话、查看工具进度、处理审批和编辑项目文件。
 
 ## 项目亮点
 
@@ -87,7 +90,7 @@ macOS 将 DMG 中的 **Codex Remote Web.app** 拖入 Applications 后打开。Wi
 
 ### CLI 便携包
 
-以下示例针对 **0.2.1-beta.1** 便携包，请按实际下载选择对应的包名与版本；正式发布前，候选包位于 CI Artifact。通过终端运行时，关闭终端或按 Ctrl+C 停止网关。
+以下示例使用 **0.2.1-beta.1** 便携包，请按实际下载选择对应的包名与版本。按 Ctrl+C 或关闭终端即可停止网关。
 ```sh
 archive=codex-remote-web-0.2.1-beta.1-linux-x64.tar.gz
 # arm64 改为 codex-remote-web-0.2.1-beta.1-linux-arm64.tar.gz

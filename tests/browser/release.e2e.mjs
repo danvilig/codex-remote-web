@@ -70,7 +70,7 @@ try {
   scan(unpacked);
   const inventory=JSON.parse(readFileSync(join(unpacked,'third-party/dependencies.json'),'utf8'));
   assert.ok(inventory.length>10);
-  const purifier=inventory.find(item=>item.name==='dompurify');assert.equal(purifier.version,'3.4.17');
+  const purifier=inventory.find(item=>item.name==='dompurify');assert.equal(purifier.version,pkg.dependencies.dompurify);
   assert.ok(purifier.notices.some(path=>/LICENSE$/i.test(path)));
   assert.match(readFileSync(join(unpacked,purifier.notices.find(path=>/LICENSE$/i.test(path))),'utf8'),/Apache License/);
   assert.equal(inventory.find(item=>item.name==='katex').version,'0.18.2');
