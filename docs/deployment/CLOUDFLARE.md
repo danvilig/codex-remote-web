@@ -4,7 +4,7 @@
 
 ## 网页向导
 
-已有健康的远程 Tunnel 时，可通过本地页面的 **设置 → 远程访问** 或 `bun run setup:cloudflare` 使用内置网页配置，无需逐个复制 AUD 和 Team Domain。见 [网页向导说明](SETUP.md)。以下手动步骤仍可使用，向导不会自动迁移手工部署。
+已有健康的远程 Tunnel 时，可通过本地页面的 **设置 → 远程访问** 或 `bun run setup:cloudflare` 使用内置网页配置，无需逐个复制 AUD 和 Team Domain。API Token 权限会随所选登录方式变化，WebUI 密码无需 Access 或 Zero Trust 权限。见[网页向导中的按模式权限表](SETUP.md#cloudflare-权限)。以下手动 Access 步骤仍可使用，向导不会自动迁移手工部署。
 
 ## 先准备应用，再增加路由
 

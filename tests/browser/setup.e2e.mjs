@@ -26,6 +26,15 @@ try {
   await page.locator('[data-action=continueLogin]').click();
   await page.locator('[data-stage=account]:visible').waitFor();
   assert.equal(await page.locator('[data-access-only]').first().isVisible(),true);
+  assert.match(await page.locator('[data-remote=tokenPermissionHint]').textContent(), /four common permissions.*Access: Apps and Policies Edit.*Organizations.*Read/);
+  await page.evaluate(() => {
+    window.__copiedPermissions = '';
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async value => { window.__copiedPermissions = value; } } });
+  });
+  await page.locator('[data-action=copyPermissions]').click();
+  await page.waitForFunction(() => document.querySelector('[data-remote=message]').textContent === 'Permission list copied.');
+  assert.match(await page.evaluate(() => window.__copiedPermissions), /Access: Apps and Policies → Edit/);
+  assert.match(await page.evaluate(() => window.__copiedPermissions), /Access: Organizations, Identity Providers, and Groups → Read/);
   assert.equal(new URL(page.url()).hash,'');
   assert.equal(await page.locator('[data-stage=account]').textContent().then(value=>/saved.*future|future management|future visits/i.test(value)),false);
   assert.equal(await page.locator('[data-stage=account]').evaluate(node=>getComputedStyle(node).animationName),'settings-enter');
@@ -294,6 +303,16 @@ try {
     await passwordPage.locator('[data-action=continueLogin]').click();
     await passwordPage.locator('[data-stage=account]:visible').waitFor();
     assert.equal(await passwordPage.locator('[data-access-only]:visible').count(), 0);
+    assert.equal(await passwordPage.locator('[data-remote=tokenPermissionHint]').textContent(), 'This token needs Account Settings Read, Cloudflare Tunnel Edit, Zone Read, and DNS Edit. It does not need Access or Zero Trust permissions.');
+    assert.deepEqual(await passwordPage.locator('.remote-permission-row:visible code').allTextContents(), ['Account', 'Account Settings', 'Read', 'Account', 'Cloudflare Tunnel', 'Edit', 'Zone', 'Zone', 'Read', 'Zone', 'DNS', 'Edit']);
+    await passwordPage.evaluate(() => {
+      window.__copiedPermissions = '';
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async value => { window.__copiedPermissions = value; } } });
+    });
+    await passwordPage.locator('[data-action=copyPermissions]').click();
+    await passwordPage.waitForFunction(() => document.querySelector('[data-remote=message]').textContent === 'Permission list copied.');
+    assert.equal(await passwordPage.evaluate(() => window.__copiedPermissions), 'Account → Account Settings → Read\nAccount → Cloudflare Tunnel → Edit\nZone → Zone → Read\nZone → DNS → Edit');
+    await passwordPage.screenshot({ path: artifact('setup-password-token-permissions.png'), animations:'disabled' });
     await passwordPage.locator('[name=token]').fill(TOKEN);
     await passwordPage.locator('[data-stage=account] button[type=submit]').click();
     await passwordPage.locator('[name=tunnelId] option[value="tunnel-12345"]').waitFor({ state:'attached' });

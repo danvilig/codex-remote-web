@@ -222,7 +222,9 @@ export function mountRemoteAccess(root, { t = value => value, standalone = false
     for (const name of ['password', 'passwordConfirm', 'sessionDays']) field(name).disabled = access;
     field('password').required = !access;
     field('passwordConfirm').required = !access;
-    $('[data-remote=tokenPermissionHint]').textContent = t(access ? 'Add Access application edit and Access organization read to the Tunnel, DNS and account read permissions.' : 'Account and domain read access, Tunnel edit, and DNS edit are required for this login method.');
+    $('[data-remote=tokenPermissionHint]').textContent = t(access
+      ? 'This token needs the four common permissions below plus Access: Apps and Policies Edit and Access: Organizations, Identity Providers, and Groups Read, all scoped to this account.'
+      : 'This token needs Account Settings Read, Cloudflare Tunnel Edit, Zone Read, and DNS Edit. It does not need Access or Zero Trust permissions.');
   }
   async function startAddress(state = null, edit = false) {
     editing = edit;
