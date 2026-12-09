@@ -30,6 +30,7 @@
 
 ## Unreleased
 
+- Let fixed-domain deployments choose WebUI password login without Cloudflare Zero Trust or Cloudflare Access email verification. Select matching Cloudflare API Token permissions before connecting and choose a 7-day or 30-day password session.
 - Add a unified macOS/Windows/Linux desktop settings window, tray controls and an independent user-session gateway agent.
 - Align desktop and Web settings with shared themes, controls, keyboard access, reduced motion and operation feedback.
 - Add desktop-managed fixed-domain deployment, protected Windows temporary access, login startup and lifecycle diagnostics.

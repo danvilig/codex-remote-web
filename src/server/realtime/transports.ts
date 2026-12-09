@@ -15,14 +15,14 @@ server.on("upgrade", async (req, socket, head) => {
   let pathname = "";
   try { pathname = new URL(req.url || "/", "http://localhost").pathname; }
   catch { socket.destroy(); return; }
-  const auth = accessAuth ? await accessAuth(req) : { ok: localAuth!.authorized(req), principal: null, status: 401, code: 'AUTH_REQUIRED' };
+  const auth = accessAuth ? await accessAuth(req) : { ok: localAuth!.authorized(req), principal: localAuth!.remoteSession(req), status: 401, code: 'AUTH_REQUIRED' };
   if (socket.destroyed) return;
   if ((pathname !== "/ws" && pathname !== "/terminal") || !auth.ok) {
     const body = JSON.stringify({ error: "Authentication required", code: auth.code || 'AUTH_REQUIRED' });
     socket.end([
       `HTTP/1.1 ${auth.status === 403 ? "403 Forbidden" : "401 Unauthorized"}`,
       "Connection: close",
-      ...(accessAuth ? [] : ['WWW-Authenticate: Basic realm="Codex WebUI", charset="UTF-8"']),
+      ...(accessAuth || localAuth?.fixedPassword ? [] : ['WWW-Authenticate: Basic realm="Codex WebUI", charset="UTF-8"']),
       "Content-Type: application/json; charset=utf-8",
       `Content-Length: ${Buffer.byteLength(body)}`,
       "X-Content-Type-Options: nosniff",

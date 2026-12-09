@@ -27,7 +27,7 @@ macOS 15+ 仅支持 Apple Silicon；Windows 11 仅支持 x64、NTFS 和 Windows 
 先初始化并启动本地网关，再进入统一的“远程访问”页面：
 
 - 临时访问：填写唯一允许邮箱，显式启动受保护的临时 HTTPS 地址；停止或重新登录后需重新生成，不自动公开新地址。
-- 固定域名：复用现有 Cloudflare Tunnel + Access 向导，支持新建专用 Tunnel、已有 Tunnel、预览、应用、调整、诊断和移除。桌面代理管理独立的 Access 网关与自有连接器；就绪检查通过后才添加公网路由。
+- 固定域名：先选择 WebUI 密码或 Cloudflare Access 邮箱登录，再复用或新建 Tunnel。WebUI 密码不需要 Zero Trust，支持 7 天或 30 天登录会话。桌面代理管理独立回环网关与连接器，并在所选认证就绪后添加公网路由。
 - 本地网关和固定域名网关使用不同端口。公网管理 API 不进入 Tunnel，Access、Origin、文件范围和审批边界继续由服务端校验。
 - Windows 临时访问使用专用 loopback 端口及每次运行重新生成的随机 Host 凭据，只有受邮箱保护的 cloudflared 连接器掌握该凭据；HTTP 和 WebSocket 均校验。不会退化为可直接访问的无认证源站。
 

@@ -89,6 +89,7 @@ async function start(){
   }catch(reason){console.error('[codex-webui] authentication status failed',reason);return}
   globalThis.__codexWebuiAccessIdentity=status.authenticated&&['cloudflare-access','quick-tunnel'].includes(status.mode)?status.identity:null;
   if(['cloudflare-access','quick-tunnel'].includes(status.mode)){const session=installAccessSession(status,{translate:t});if(session.required)return}
+  if(status.mode==='webui-password' && status.authenticated)installAccessSession(status,{translate:t});
   if(status.authenticated||(!status.setupRequired&&!status.passwordRequired)){await loadApp();return}
   const gate=$('#passwordGate'),app=$('#app'),input=$('#passwordInput'),confirmInput=$('#passwordConfirmInput'),form=$('#passwordLoginForm'),button=$('#passwordLoginButton'),error=$('#passwordError'),title=$('#passwordTitle');
   let mode=status.setupRequired?'setup':'login';
@@ -124,9 +125,10 @@ async function start(){
       const data=await response.json().catch(()=>({}));
       if(!response.ok){
         if(mode==='setup'&&response.status===409){mode='login';input.value='';configure();throw new Error(t('A password was already set. Log in to continue.'));}
-        throw new Error(data.error||t(mode==='setup'?'Unable to set the password':'Unable to log in'));
+        throw new Error(t(data.error || (mode==='setup'?'Unable to set the password':'Unable to log in')));
       }
       gate.hidden=true;app.removeAttribute('aria-hidden');app.inert=false;input.value='';confirmInput.value='';
+      if(status.mode==='webui-password')installAccessSession({...status,authenticated:true},{translate:t});
       await loadApp();
     }catch(reason){error.textContent=reason instanceof Error?reason.message:String(reason);error.hidden=false;input.select()}
     finally{button.disabled=false;button.textContent=t(mode==='setup'?'Set password':'Log in')}

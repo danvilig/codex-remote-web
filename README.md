@@ -9,7 +9,7 @@
 
 [Downloads](https://github.com/danvilig/codex-remote-web/releases) · [Quick start](#quick-start) · [Report an issue](https://github.com/danvilig/codex-remote-web/issues/new/choose) · [简体中文](README-zh.md)
 
-A self-hosted browser workspace using **Cloudflare Tunnel + Access**. Set up remote access through the web UI, then continue conversations, follow tool activity, handle approvals, and edit project files from another device.
+A self-hosted browser workspace using **Cloudflare Tunnel**. Choose a WebUI password or Cloudflare Access for remote sign-in, then continue conversations, follow tool activity, handle approvals, and edit project files from another device. WebUI password sign-in does not require a Cloudflare Zero Trust organization. Cloudflare Access email verification does.
 
 ## Highlights
 
@@ -135,12 +135,12 @@ For a desktop-managed gateway, open **Remote access** in the desktop app; its br
 | | Fixed domain | Temporary access without a domain |
 | --- | --- | --- |
 | Address | Your own domain or subdomain | An automatically assigned temporary HTTPS address |
-| Login protection | Cloudflare Access, restricted to one email address | Email verification code, restricted to one email address |
-| Requirements | Cloudflare account, a domain hosted on Cloudflare, API Token and cloudflared; managed by the desktop app or Linux user-level systemd | cloudflared with `--allowed-mail` support |
-| Setup | Start setup → Choose Tunnel and domain → Preview → Apply | Temporary access → Enter email → Start |
+| Login protection | WebUI password or Cloudflare Access email verification | Email verification code, restricted to one email address |
+| Requirements | Cloudflare account, a domain hosted on Cloudflare, an API Token scoped for the selected login mode, and cloudflared; managed by the desktop app or Linux user-level systemd | cloudflared with `--allowed-mail` support |
+| Setup | Start setup → Choose login method → Choose Tunnel and domain → Preview → Apply | Temporary access → Enter email → Start |
 | Lifecycle | Desktop-managed background gateway/connector or a Linux user service | Runs with the gateway and connector; generate a new address after stopping |
 
-The fixed-domain wizard can identify local connectors, reuse or create a Tunnel, accept a subdomain or `@` for the root domain, and later change the domain, Tunnel, or allowed email. By default, it uses a separate protected gateway at `127.0.0.1:8900`, keeping the local workspace available. The desktop app manages this gateway and its connector on macOS/Windows/Linux; headless automatic service deployment uses Linux user-level systemd.
+Choose WebUI password to deploy a fixed domain without creating a Cloudflare Zero Trust organization. The password is entered in the local setup UI and stored by the service as a scrypt hash. Browser sessions last 7 or 30 days, and you can change the password from local management to revoke existing sessions. Cloudflare Access email verification remains available for accounts with a configured Zero Trust organization and login method. The fixed-domain wizard can identify local connectors, reuse or create a Tunnel, accept a subdomain or `@` for the root domain, and later change the domain, Tunnel, or allowed email. By default, it uses a separate protected gateway at `127.0.0.1:8900`, keeping the local workspace available. The desktop app manages this gateway and its connector on macOS/Windows/Linux; headless automatic service deployment uses Linux user-level systemd.
 
 New fixed-domain Access applications use a **30-day (`720h`) application session** with an HttpOnly, SameSite=Lax cookie. Existing applications are not changed by upgrading WebUI. Administrators must adjust their cloud-side settings separately if desired; shorter policy/global/client sessions, revocation, logout or cookie clearing can require an earlier sign-in. This does not change temporary-address email-code authentication. See [Access session migration](docs/deployment/CLOUDFLARE.md).
 

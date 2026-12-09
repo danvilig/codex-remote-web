@@ -171,8 +171,15 @@ func runGateway() error {
 		return err
 	}
 	var local *localAuthenticator
+	authStore := os.Getenv("CODEX_WEBUI_AUTH_STORE")
+	if authStore == "" {
+		if os.Getenv("CODEX_WEBUI_AUTH_MODE") == "webui-password" {
+			return errors.New("WebUI password mode requires a private password store")
+		}
+		authStore = filepath.Join(w.privateRoot, "codex-webui-auth.json")
+	}
 	if access == nil {
-		local, err = loadLocalAuth(getenvDefault("CODEX_WEBUI_AUTH_STORE", filepath.Join(w.privateRoot, "codex-webui-auth.json")), getenvDefault("CODEX_WEBUI_PASSWORD", os.Getenv("CODEX_WEBUI_ACCESS_TOKEN")), loopbackHost(host))
+		local, err = loadLocalAuth(authStore, getenvDefault("CODEX_WEBUI_PASSWORD", os.Getenv("CODEX_WEBUI_ACCESS_TOKEN")), loopbackHost(host))
 		if err != nil {
 			return err
 		}
@@ -182,7 +189,13 @@ func runGateway() error {
 	app := &gatewayApp{bridge: b, root: root, local: local, access: access, version: version, mux: http.NewServeMux(), config: map[string]any{
 		"home": w.home, "defaultCwd": w.cwd, "reviewRoot": reviewRoot, "projectless": projectless, "capabilities": map[string]bool{"terminal": terminal, "reviewWrite": reviewWrite},
 	}}
-	app.setup = &setupHTTP{root: root, desktop: os.Getenv("CODEX_WEBUI_DESKTOP_CHILD") == "1", quick: newQuickTunnel(app, filepath.Join(w.home, ".config", "codex-remote-web")), access: access}
+	remoteMode := ""
+	if access != nil {
+		remoteMode = "cloudflare-access"
+	} else if local != nil {
+		remoteMode = local.mode
+	}
+	app.setup = &setupHTTP{root: root, desktop: os.Getenv("CODEX_WEBUI_DESKTOP_CHILD") == "1", quick: newQuickTunnel(app, filepath.Join(w.home, ".config", "codex-remote-web")), access: access, remoteMode: remoteMode, publicOrigin: os.Getenv("CODEX_WEBUI_PUBLIC_ORIGIN")}
 	if !app.setup.desktop {
 		app.setup.managed = newHeadlessSetup(w.home, appRoot)
 	}

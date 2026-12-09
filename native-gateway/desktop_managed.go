@@ -29,16 +29,19 @@ type desktopManaged struct {
 	done                                   chan struct{}
 	plan                                   *desktopCloudPlan
 	connectorID                            string
+	authMode                               string
+	publicTransport                        http.RoundTripper
 }
 
 type desktopCloudPlan struct {
-	ID       string
-	Input    desktopRemoteInput
-	Snapshot desktopCloudSnapshot
-	Expires  time.Time
-	Previous *desktopDeploymentReceipt
-	Source   desktopChangeSource
-	Identity bool
+	ID         string
+	Input      desktopRemoteInput
+	Snapshot   desktopCloudSnapshot
+	Expires    time.Time
+	Previous   *desktopDeploymentReceipt
+	Source     desktopChangeSource
+	Identity   bool
+	Credential *passwordRecord
 }
 
 func (a *desktopAgent) setupBusy() bool {
@@ -64,7 +67,7 @@ func (a *desktopAgent) setupStatus() map[string]any {
 	if phase == "" {
 		phase = "idle"
 	}
-	status := map[string]any{"phase": phase, "steps": append([]string{}, m.steps...), "error": nil, "connected": m.client.token != "", "accounts": append([]map[string]any{}, m.accounts...), "savedCredential": m.saved, "credentialError": nil, "busy": m.done != nil}
+	status := map[string]any{"phase": phase, "steps": append([]string{}, m.steps...), "error": nil, "connected": m.client.token != "", "accounts": append([]map[string]any{}, m.accounts...), "savedCredential": m.saved, "credentialError": nil, "busy": m.done != nil, "authMode": m.authMode}
 	if m.failure != "" {
 		status["error"] = m.failure
 	}
@@ -96,13 +99,29 @@ func (a *desktopAgent) cloudClient() (desktopCloud, error) {
 }
 
 type desktopCredential struct {
-	Version int    `json:"version"`
-	Token   string `json:"token"`
+	Version  int    `json:"version"`
+	Token    string `json:"token"`
+	AuthMode string `json:"authMode,omitempty"`
 }
 
-func (a *desktopAgent) cloudConnect(ctx context.Context, token string, save bool) ([]map[string]any, error) {
+func (a *desktopAgent) cloudConnect(ctx context.Context, token, authMode string, save bool) ([]map[string]any, error) {
 	if !desktopCloudToken.MatchString(token) {
 		return nil, desktopFailure(400, "", "Enter a valid Cloudflare API token.")
+	}
+	if authMode == "" {
+		authMode = "cloudflare-access"
+	}
+	if authMode != "password" && authMode != "cloudflare-access" {
+		return nil, desktopFailure(400, "", "Choose a login method before connecting Cloudflare.")
+	}
+	if save {
+		receipt, err := a.readDeployment()
+		if err != nil {
+			return nil, err
+		}
+		if receipt != nil && receipt.Phase != "removed" && (receipt.Input.AuthMode == "password") != (authMode == "password") {
+			return nil, cloudConflict("Use a Cloudflare token for the login method of the current deployment.")
+		}
 	}
 	a.managed.mu.Lock()
 	client := desktopCloud{token: token, transport: a.managed.client.transport}
@@ -118,14 +137,14 @@ func (a *desktopAgent) cloudConnect(ctx context.Context, token string, save bool
 		}
 	}
 	if save {
-		if err := writeDesktopJSON(filepath.Join(a.directory, "management-token.json"), desktopCredential{Version: 1, Token: token}); err != nil {
+		if err := writeDesktopJSON(filepath.Join(a.directory, "management-token.json"), desktopCredential{Version: 1, Token: token, AuthMode: authMode}); err != nil {
 			return nil, err
 		}
 	}
 	m := &a.managed
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.client, m.accounts, m.plan, m.saved, m.restoreAttempted, m.credentialError = client, accounts, nil, true, true, ""
+	m.client, m.accounts, m.plan, m.saved, m.restoreAttempted, m.credentialError, m.authMode = client, accounts, nil, true, true, "", authMode
 	return accounts, nil
 }
 
@@ -143,7 +162,7 @@ func (a *desktopAgent) cloudResume(ctx context.Context) {
 	if err != nil || exists && (credential.Version != 1 || !desktopCloudToken.MatchString(credential.Token)) {
 		err = desktopFailure(400, "", "The saved management token cannot be read securely. Replace or forget it.")
 	} else if exists {
-		_, err = a.cloudConnect(ctx, credential.Token, false)
+		_, err = a.cloudConnect(ctx, credential.Token, credential.AuthMode, false)
 	}
 	if err != nil {
 		m.mu.Lock()
@@ -162,6 +181,7 @@ func (a *desktopAgent) cloudLock(forget bool) error {
 			return err
 		}
 		m.saved = false
+		m.authMode = ""
 	}
 	m.client.token = ""
 	m.accounts = nil
@@ -188,13 +208,19 @@ func (a *desktopAgent) cloudDiscover(ctx context.Context, id string) (any, error
 	if err != nil {
 		return nil, err
 	}
-	var org map[string]any
-	if err := client.get(ctx, base+"/access/organizations", &org); err != nil {
-		return nil, err
-	}
-	team := cloudString(org["auth_domain"])
-	if !desktopTeamDomain.MatchString(team) {
-		return nil, desktopFailure(400, "", "Complete Zero Trust onboarding and configure a login method in Cloudflare first.")
+	a.managed.mu.Lock()
+	authMode := a.managed.authMode
+	a.managed.mu.Unlock()
+	team := ""
+	if authMode != "password" {
+		var org map[string]any
+		if err := client.get(ctx, base+"/access/organizations", &org); err != nil {
+			return nil, err
+		}
+		team = cloudString(org["auth_domain"])
+		if !desktopTeamDomain.MatchString(team) {
+			return nil, desktopFailure(400, "", "Complete Zero Trust onboarding and configure a login method in Cloudflare first.")
+		}
 	}
 	zoneList, tunnelList := []map[string]any{}, []map[string]any{}
 	for _, zone := range zones {
@@ -237,6 +263,18 @@ func (a *desktopAgent) cloudInput(ctx context.Context, client desktopCloud, body
 	if err := json.Unmarshal(body, &base); err != nil {
 		return base, desktopFailure(400, "", "Select a valid Cloudflare resource.")
 	}
+	a.managed.mu.Lock()
+	connectedMode := a.managed.authMode
+	a.managed.mu.Unlock()
+	if connectedMode == "" {
+		connectedMode = "cloudflare-access"
+	}
+	if base.AuthMode == "" {
+		base.AuthMode = connectedMode
+	}
+	if base.AuthMode != connectedMode {
+		return base, desktopFailure(400, "", "Reconnect Cloudflare after choosing the login method.")
+	}
 	if value, ok := raw["subdomain"]; ok {
 		var name string
 		if json.Unmarshal(value, &name) != nil || !desktopResourceID.MatchString(base.ZoneID) {
@@ -265,8 +303,20 @@ func (a *desktopAgent) cloudInput(ctx context.Context, client desktopCloud, body
 	base.Hostname = strings.ToLower(strings.TrimSpace(base.Hostname))
 	base.Email = strings.ToLower(strings.TrimSpace(base.Email))
 	create := base.TunnelMode == "create"
+	if base.AuthMode == "" {
+		base.AuthMode = "cloudflare-access"
+	}
+	if base.AuthMode != "password" && base.AuthMode != "cloudflare-access" {
+		return base, desktopFailure(400, "", "Choose a valid login method.")
+	}
+	if base.AuthMode == "password" {
+		if base.SessionDays != 7 && base.SessionDays != 30 {
+			return base, desktopFailure(400, "", "Choose a 7-day or 30-day session.")
+		}
+		base.Email = ""
+	}
 	if !validCloudInput(base, create) {
-		return base, desktopFailure(400, "", "Choose a valid hostname, allowed email, local service port and Cloudflare resources.")
+		return base, desktopFailure(400, "", "Choose a valid hostname, login settings, local service port and Cloudflare resources.")
 	}
 	if create {
 		base.TunnelID = ""
@@ -324,10 +374,29 @@ func (a *desktopAgent) cloudPreview(ctx context.Context, body json.RawMessage, c
 	if err != nil {
 		return nil, err
 	}
+	var credentials struct {
+		Password string `json:"password"`
+		Confirm  string `json:"passwordConfirm"`
+	}
+	if err := json.Unmarshal(body, &credentials); err != nil {
+		return nil, desktopFailure(400, "", "Enter the WebUI password in the local setup form.")
+	}
+	if input.AuthMode == "password" && (len(credentials.Password) < 12 || len(credentials.Password) > 256) {
+		return nil, desktopFailure(400, "", "The WebUI password must be between 12 and 256 characters.")
+	}
+	if input.AuthMode == "password" && credentials.Password != credentials.Confirm {
+		return nil, desktopFailure(400, "", "Passwords do not match.")
+	}
+	if input.AuthMode == "cloudflare-access" && credentials.Password != "" {
+		return nil, desktopFailure(400, "", "A WebUI password was supplied for Cloudflare Access login.")
+	}
 	if old != nil && old.Phase != "removed" {
 		previous := old.Input
 		if old.SourceInput != nil {
 			previous = *old.SourceInput
+		}
+		if previous.AuthMode == "" {
+			previous.AuthMode = "cloudflare-access"
 		}
 		if old.Phase == "complete" && previous == input {
 			return map[string]any{"installed": true, "hostname": input.Hostname, "changes": []string{}, "message": "This workspace is already configured. Run diagnostics or remove the managed deployment."}, nil
@@ -355,6 +424,12 @@ func (a *desktopAgent) cloudPreview(ctx context.Context, body json.RawMessage, c
 		return nil, err
 	}
 	pl := &desktopCloudPlan{ID: id, Input: input, Snapshot: snapshot, Expires: time.Now().Add(10 * time.Minute)}
+	if input.AuthMode == "password" {
+		pl.Credential, err = newPasswordRecord(credentials.Password)
+		if err != nil {
+			return nil, err
+		}
+	}
 	a.managed.mu.Lock()
 	a.managed.plan = pl
 	a.managed.mu.Unlock()
@@ -362,14 +437,21 @@ func (a *desktopAgent) cloudPreview(ctx context.Context, body json.RawMessage, c
 	if create {
 		changes = append(changes, "Create a dedicated Tunnel and install a local connector without changing existing connectors.")
 	}
-	changes = append(changes, "Create an Access application allowing only the selected email.", "Install and start a protected user service on the selected loopback port.", "Add one protected route while preserving the existing Tunnel configuration.", "Create a proxied DNS record and check the public login boundary.")
+	if input.AuthMode == "password" {
+		changes = append(changes, "Install and verify WebUI password authentication on a protected local service.")
+	} else {
+		changes = append(changes, "Create an Access application allowing only the selected email.")
+	}
+	changes = append(changes, "Add one protected route while preserving the existing Tunnel configuration.", "Create a proxied DNS record and check the public login boundary.")
 	return map[string]any{"id": id, "hostname": input.Hostname, "expiresAt": pl.Expires.UnixMilli(), "changes": changes, "service": fmt.Sprintf("127.0.0.1:%d", input.Port), "teamDomain": snapshot.TeamDomain}, nil
 }
 
 func cloudTargetAvailable(snapshot desktopCloudSnapshot, input desktopRemoteInput, old *desktopDeploymentReceipt) error {
-	for _, app := range snapshot.Apps {
-		if old == nil || cloudString(app["id"]) != old.AppID || cloudString(app["domain"]) != old.Input.Hostname {
-			return cloudConflict("This hostname already has an Access application. Choose an unused subdomain.")
+	if input.AuthMode != "password" {
+		for _, app := range snapshot.Apps {
+			if old == nil || cloudString(app["id"]) != old.AppID || cloudString(app["domain"]) != old.Input.Hostname {
+				return cloudConflict("This hostname already has an Access application. Choose an unused subdomain.")
+			}
 		}
 	}
 	for _, record := range snapshot.DNS {
@@ -492,10 +574,27 @@ func (a *desktopAgent) setupRequest(ctx context.Context, raw json.RawMessage) (a
 		values, _ := url.ParseQuery(query)
 		return a.cloudDiscover(ctx, values.Get("accountId"))
 	case "connect":
-		var form struct{ Token string }
+		var form struct {
+			Token    string
+			AuthMode string
+		}
 		_ = json.Unmarshal(request.Body, &form)
-		accounts, err := a.cloudConnect(ctx, form.Token, true)
+		accounts, err := a.cloudConnect(ctx, form.Token, form.AuthMode, true)
 		return map[string]any{"accounts": accounts}, err
+	case "password/reset":
+		var form struct {
+			Password string `json:"password"`
+		}
+		if json.Unmarshal(request.Body, &form) != nil || len(form.Password) < 12 || len(form.Password) > 256 {
+			return nil, desktopFailure(400, "", "The WebUI password must be between 12 and 256 characters.")
+		}
+		resetErr := a.withCloudDiskLock(func() error {
+			return a.resetManagedPassword(ctx, form.Password)
+		})
+		if resetErr != nil {
+			return nil, resetErr
+		}
+		return map[string]bool{"reset": true}, nil
 	case "preview", "change/preview":
 		if path == "preview" && a.systemd == nil && a.local.snapshot().Phase != "running" {
 			return nil, cloudConflict("Initialize and start the local gateway first")
@@ -592,6 +691,56 @@ func (a *desktopAgent) setupRequest(ctx context.Context, raw json.RawMessage) (a
 	default:
 		return nil, desktopFailure(404, "", "Unknown desktop setup operation")
 	}
+}
+
+func (a *desktopAgent) resetManagedPassword(ctx context.Context, password string) error {
+	receipt, err := a.readDeployment()
+	if err != nil {
+		return err
+	}
+	if receipt == nil || receipt.Phase != "complete" || receipt.Input.AuthMode != "password" || receipt.AuthStore == "" || len(receipt.AuthStoreOwner) < 16 {
+		return cloudConflict("No completed WebUI password deployment was found.")
+	}
+	if err := a.assertOwnedDeployment(receipt); err != nil {
+		return err
+	}
+	current, err := a.managedPasswordRecord(receipt)
+	if err != nil {
+		return err
+	}
+	if current == nil {
+		return cloudConflict("The WebUI password store is missing.")
+	}
+	next, err := newPasswordRecord(password)
+	if err != nil {
+		return err
+	}
+	next.Owner = receipt.AuthStoreOwner
+	if err := writeDesktopJSON(receipt.AuthStore, next); err != nil {
+		return err
+	}
+	restart := func(ctx context.Context) error {
+		if a.systemd != nil {
+			if err := a.systemd.run("restart", setupSystemdService); err != nil {
+				return err
+			}
+			return a.systemd.ready(ctx, receipt)
+		}
+		a.protected.stop()
+		if err := a.activateProtected(receipt); err != nil {
+			return err
+		}
+		return cloudProtectedReady(ctx, receipt)
+	}
+	if err := restart(ctx); err != nil {
+		if restoreErr := writeDesktopJSON(receipt.AuthStore, current); restoreErr != nil {
+			return errors.Join(err, restoreErr)
+		}
+		rollback, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return errors.Join(err, restart(rollback))
+	}
+	return nil
 }
 
 func (a *desktopAgent) cloudSave(receipt *desktopDeploymentReceipt) error {

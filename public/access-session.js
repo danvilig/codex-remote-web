@@ -26,7 +26,8 @@ export function installAccessSession(initialStatus, { translate = value => value
     const gate = document.querySelector('#accessGate'); gate.hidden = false;
     document.querySelector('#accessGateTitle').textContent = translate('Sign in again');
     document.querySelector('#accessGateDescription').textContent = translate('Your access session ended. Your draft is saved in this tab. Sign in to continue; messages will not be sent automatically.');
-    const link = document.querySelector('#accessLogin'); link.textContent = translate(status.mode==='quick-tunnel'?'Continue with email verification':'Continue with Cloudflare Access'); link.href = status.loginUrl || '/'; link.focus();
+    const loginLabel = { 'quick-tunnel': 'Continue with email verification', 'webui-password': 'Continue with WebUI password' }[status.mode] || 'Continue with Cloudflare Access';
+    const link = document.querySelector('#accessLogin'); link.textContent = translate(loginLabel); link.href = status.loginUrl || '/'; link.focus();
   }
   async function check() {
     if (required) return true;
@@ -50,8 +51,7 @@ export function installAccessSession(initialStatus, { translate = value => value
     if (required) throw Object.assign(new Error('Authentication required'), { code: 'AUTH_REQUIRED' });
     const headers = new Headers(init?.headers || (input instanceof Request ? input.headers : undefined)); headers.set('X-Requested-With', 'XMLHttpRequest');
     try {
-      // Let the browser send the edge's HttpOnly Access cookie. JS never reads
-      // or persists it; the origin still requires a verified Access assertion.
+      // The browser sends the HttpOnly session cookie. JavaScript never reads or stores it.
       const response = await rawFetch(input, { ...init, credentials: 'same-origin', headers });
       if (response.status === 401 || response.status === 403 || response.redirected || response.headers.get('content-type')?.includes('text/html')) await check();
       return response;

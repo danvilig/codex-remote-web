@@ -110,7 +110,11 @@ try {
   await page.locator('#dependencies').evaluate(node => { for (const code of node.querySelectorAll('code')) code.textContent = '/opt/tools/' + code.closest('li').querySelector('strong').textContent; });
   await page.locator('h2[data-text=Appearance]').evaluate(node => node.scrollIntoView({ block: 'start' }));
   await page.screenshot({ path: join(root, '.artifacts/desktop-settings-controls-zh.png'), fullPage: true, animations: 'disabled' });
-  await page.locator('[data-page=remote]').click(); await page.locator('[name=token]').waitFor({ state: 'visible' });
+  await page.locator('[data-page=remote]').click();
+  await page.locator('[data-stage=login]:visible').waitFor();
+  assert.equal(await page.locator('input[name=authMode][value=password]').isChecked(), true);
+  await page.locator('[data-action=continueLogin]').click();
+  await page.locator('[name=token]').waitFor({ state: 'visible' });
   assert.equal(await page.locator('[data-stage=account]').isVisible(), true);
   await page.waitForFunction(() => document.querySelector('[data-stage=account] h2').textContent === '连接 Cloudflare');
   await page.screenshot({ path: join(root, '.artifacts/desktop-remote-zh.png'), fullPage: true, animations: 'disabled' });

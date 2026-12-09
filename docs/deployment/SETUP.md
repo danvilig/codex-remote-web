@@ -1,6 +1,6 @@
 # Cloudflare 网页接入向导
 
-向导复用 Codex Remote Web 的主题、表单、按钮和设置导航。首版支持 **Linux + 用户级 systemd + 已有 Cloudflare 账户、域名和登录方式**。配置流程已有隔离回归，并完成真实域名 Access 登录与公网工作区连通验证；支持复用远程 Tunnel，或创建专用 Tunnel 并使用已安装的 cloudflared 启动独立连接器；不自动下载或安装 cloudflared 软件。Docker 容器不具备宿主机用户 systemd，首版自动部署向导仅用于原生安装。
+向导复用 Codex Remote Web 的主题、表单、按钮和设置导航。Linux 无桌面自动部署使用用户级 systemd，桌面版适用于 macOS、Windows 和 Linux。固定域名支持 WebUI 密码或 Cloudflare Access 邮箱验证码登录，可复用远程 Tunnel，或创建专用 Tunnel 并使用已安装的 cloudflared 启动独立连接器；不自动下载或安装 cloudflared 软件。Docker 容器不具备宿主机用户 systemd，自动管理向导用于原生安装。
 
 ## 打开页面
 
@@ -16,22 +16,37 @@
 
 服务器没有桌面浏览器时，通过 SSH 将终端打印的 loopback 端口转发到自己的电脑：`ssh -L 本地端口:127.0.0.1:服务器向导端口 你的服务器`。在本地打开相应 URL，并保留链接中的 `#setup=...`。不要把配置入口通过 Tunnel 暴露到公网，不要把一次性链接放到公开日志或聊天。
 
-## Cloudflare 授权
+## 先选登录方式，再创建令牌
 
-在 Cloudflare Dashboard 的 **My Profile → API Tokens → Create Token → Custom token** 中添加权限。向导需要同时读取账户、域名、现有 Tunnel 和 Access 组织，并创建 Access 应用、Tunnel 路由和 DNS 记录。权限选择器每一行都是三段：**资源范围 → 权限组 → 访问级别**。请按下面的官方字段逐行添加：
+固定域名向导先提供两种选项。**WebUI 密码**不依赖 Zero Trust，用户在本机配置页设置至少 12 个字符的密码，并选择 7 天或 30 天会话。**Cloudflare Access 邮箱验证码**需要先在 Cloudflare 建立 Zero Trust 组织并启用 One-time PIN，登录策略只允许指定邮箱。登录方式会随管理 API Token 一起保存，重新打开向导时自动恢复，切换模式需重新连接对应令牌。
+
+连接、预览和部署时，密码模式不调用 Access API、不创建 Access 应用，也不为 Tunnel 路由设置 Cloudflare Access JWT 门禁。无论哪种模式，原生网关仍只监听 loopback，并独立验证公网工作区 HTTP、SSE 和 WebSocket 请求。部署路由只在本机就绪探测确认所选登录保护后发布。
+
+## Cloudflare 权限
+
+先在本机向导选择登录方式，再创建相应的 Cloudflare API Token。两种方式都需要读取账户和域名、管理 Tunnel 配置以及编辑所选域名的 DNS。只有 Cloudflare Access 邮箱验证还需 Access 应用和组织权限。权限选择器每一行都是三段：**资源范围 → 权限组 → 访问级别**。
+
+两种模式共用这些权限：
 
 | 三段式（按控制台字段填写） | 用途 | 资源范围限制 |
 | --- | --- | --- |
 | `Account → Account Settings → Read` | 列出可选账户 | **Account Resources** 选择拥有 Tunnel 的具体账户 |
 | `Account → Cloudflare Tunnel → Edit` | 读取、合并和更新现有 Tunnel 配置 | 同一个具体账户 |
-| `Account → Access: Apps and Policies → Edit` | 创建、读取和移除 Access 应用及策略 | 同一个具体账户 |
-| `Account → Access: Organizations, Identity Providers, and Groups → Read` | 读取 Team Domain | 同一个具体账户 |
 | `Zone → Zone → Read` | 读取域名并确认归属 | **Zone Resources** 选择承载 WebUI 的具体域名 |
 | `Zone → DNS → Edit` | 创建和移除 WebUI 的 CNAME 记录 | 同一个具体域名 |
 
+选择 **Cloudflare Access 邮箱验证码**时，再添加：
+
+| 三段式（按控制台字段填写） | 用途 | 资源范围限制 |
+| --- | --- | --- |
+| `Account → Access: Apps and Policies → Edit` | 创建、读取和移除 Access 应用及策略 | 拥有 Tunnel 的同一个具体账户 |
+| `Account → Access: Organizations, Identity Providers, and Groups → Read` | 读取 Team Domain | 同一个具体账户 |
+
+选择 **WebUI 密码**时无需添加任何 Access 权限，也无需先创建 Zero Trust 组织。WebUI 在本机设置密码并以 `scrypt` 哈希存储，会话可选 7 天或 30 天。
+
 常见疑问：`Zone → Zone → Read` 只读域名信息，还必须再添加 `Zone → DNS → Edit`。Tunnel 权限请选择第一段 `Account`，再在第二段搜索 `Cloudflare Tunnel`。Access 的同名权限可出现在 **Account 和 Zone 两种范围**；本项目使用 `/accounts/.../access/...` 接口，必须选择 **Account**，不能用 Zone 级 Access 权限替代。
 
-读取 Team Domain 的接口明确列出的是 `Account → Access: Organizations, Identity Providers, and Groups → Read`。`Account → Access: Organizations → Read` 是独立的权限项，不能仅凭简称断言它们等价；当前向导清单采用端点明确列出的组合权限。[组织查询接口](https://developers.cloudflare.com/api/resources/zero_trust/subresources/organizations/methods/list/)。
+Access 模式读取 Team Domain 的接口明确列出的是 `Account → Access: Organizations, Identity Providers, and Groups → Read`。`Account → Access: Organizations → Read` 是独立的权限项，不能仅凭简称断言它们等价。[组织查询接口](https://developers.cloudflare.com/api/resources/zero_trust/subresources/organizations/methods/list/)。
 
 权限清单保留英文名称，与控制台对照；写权限可能显示为 `Edit` 或 `Write`。官方 Tunnel 列表和配置更新接口还接受以下替代项，**Tunnel 权限选一项即可**：
 
@@ -42,15 +57,15 @@
 
 资源范围也要收紧：Account 不要选 `All accounts`，Zone 不要选 `All zones`，分别指定实际账户和实际域名。不要把 `Zone → Zone → Edit` 当作 DNS 权限；向导只需要 Zone Read 加 DNS Edit。完成后点击 **Continue to summary → Create Token**，令牌只显示一次，复制到向导表单。
 
-API Token 验证通过后保存到服务器私有的 `~/.config/codex-remote-web/management-token.json`，目录权限 `700`、文件权限 `600`。这是文件权限保护的明文凭据，不是加密保险库；请勿公开或打包。浏览器表单连接时立即清空令牌，浏览器存储、部署记录与运行环境不保存该 Token。锁定或会话到期只释放内存中的客户端；再次打开管理会自动复用已保存的 Token，进程重启后同样可恢复。可用“更换 API 令牌”替换或“删除已保存的令牌”移除；后者不撤销 Cloudflare 侧的令牌，也不删除现有公网部署。首次 Cloudflare 账户、域名托管、Zero Trust 注册与登录方式仍需先在控制台完成。
+API Token 验证通过后保存到服务器私有的 `~/.config/codex-remote-web/management-token.json`，目录权限 `700`、文件权限 `600`。这是文件权限保护的明文管理凭据，不是加密保险库；请勿公开或打包。连接后浏览器立即清空令牌，浏览器存储、部署记录与运行环境不保存该 Token。锁定或会话到期只释放内存中的客户端；再次打开管理会自动复用已保存的 Token，进程重启后同样可恢复。可用“更换 API 令牌”替换或“删除已保存的令牌”移除；后者不撤销 Cloudflare 侧的令牌，也不删除现有公网部署。两种登录模式都要求 Cloudflare 账户、域名托管和 API Token；只有 Access 邮箱登录需要 Zero Trust 组织与登录方式。
 
 ## 操作顺序
 
-1. 连接账户，选择域名和 Tunnel 配置方式（复用或新建），填写子域名或 `@`、唯一允许的邮箱和空闲本地端口。默认端口为 `8900`，保留已有 `8899` 开发服务。
+1. 连接账户，选择域名和 Tunnel 配置方式（复用或新建），填写子域名或 `@`、对应登录信息和空闲本地端口。WebUI 密码只在本机提交，Access 模式填写唯一允许的邮箱。默认端口为 `8900`，保留已有 `8899` 开发服务。
 2. 预览只读取信息，不创建资源；已有同名 DNS、Access 应用、精确或通配 Tunnel 路由会阻止部署，以保护现有服务；`@` 表示所选域名本身，已有根域名记录也不会覆盖。既有手工部署不会自动接管。
-3. 选择新建时先创建专用 Tunnel，并以用户服务启动独立本机连接器；确认在线且连接器身份属于本机后，继续创建仅允许该邮箱的 Access 应用，读取 AUD 和 Team Domain，并验证返回的策略。创建原生服务前检查用户 systemd 和端口。
+3. 选择新建时先创建专用 Tunnel，并以用户服务启动独立本机连接器；确认在线且连接器身份属于本机后，Access 模式再创建仅允许该邮箱的 Access 应用，读取 AUD 和 Team Domain，并验证返回的策略。创建原生服务前检查用户 systemd 和端口。
 4. 沿用当前进程的 Codex 状态与工作目录，构建生产 bundle，生成私有环境文件和用户 unit；不会覆盖 `.env`、Codex 配置、凭据或项目文件。原生服务独立于当前开发进程。
-5. 确认新服务的认证方式、域名、AUD 和邮箱正确后，合并一条带 Protect with Access 的路由，并创建代理 CNAME。保留其余 Tunnel 配置和 catch-all。
+5. 确认新服务已启用所选认证方式后，添加固定域名路由并创建代理 CNAME。Access 模式的路由启用 Protect with Access，WebUI 密码模式由源站检查密码登录。保留其余 Tunnel 配置和 catch-all。
 6. 公网探测只检查登录跳转，DNS 生效或网络波动时显示待验证。点击公网地址自行登录，验证页面、消息、审批和手机使用。探测不会提交模型回合。
 
 源站参数显式保留该域名的 HTTP Host，避免现有 Tunnel 全局 Host 改写造成身份检查失败。首版管理一套个人部署；已有托管部署可在本机管理中修改域名、DNS 区域、已有 Tunnel、端口和邮箱，无需先移除旧部署。
@@ -80,7 +95,7 @@ API Token 验证通过后保存到服务器私有的 `~/.config/codex-remote-web
 
 ## 诊断、失败与移除
 
-页面的“运行诊断”检查本机认证配置、云端资源与单邮箱策略、公网登录边界。它不是模型调用或已登录端到端验收。
+页面的“运行诊断”检查本机认证配置、云端资源、公网登录边界以及 Access 模式的单邮箱策略。它不是模型调用或已登录端到端验收。WebUI 密码部署当前通过“更改 WebUI 密码”重置凭据；更换登录方式或其他部署设置前，先移除部署并重新配置。
 
 配置过程写入私有记录，重复提交会被拒绝；页面断线后只查询进度。正常失败会清理本次已创建资源。进程被杀死或清理不完整时，重新打开本地完整 WebUI 的管理页（也可运行独立向导），自动恢复已保存的管理 Token，然后诊断或选择“移除本向导创建的部署”。不自动重放中断的发布请求。
 
