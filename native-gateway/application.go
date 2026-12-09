@@ -299,7 +299,14 @@ func (a *gatewayApp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if a.setup != nil && a.setup.handle(w, r) {
 		return
 	}
-	mode, published, authenticator := "local", "", a.local.authenticate
+	mode, published := "local", ""
+	authenticator := func(*http.Request) authResult { return authResult{status: 401, code: "AUTH_REQUIRED"} }
+	if a.local != nil {
+		authenticator = a.local.authenticate
+	}
+	if a.local != nil && a.local.mode == "webui-password" {
+		mode, published = "webui-password", a.local.origin
+	}
 	if a.access != nil {
 		mode, published, authenticator = "cloudflare-access", a.access.origin, a.access.authenticate
 	}
@@ -337,7 +344,7 @@ func (a *gatewayApp) serveAuthenticated(w http.ResponseWriter, r *http.Request, 
 	w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
 	w.Header().Set("Cache-Control", "no-store")
 	if strings.HasPrefix(r.URL.Path, "/api/auth/") {
-		if mode == "local" && (r.URL.Path == "/api/auth/status" || r.URL.Path == "/api/auth/setup" || r.URL.Path == "/api/auth/login") {
+		if (mode == "local" || mode == "webui-password") && (r.URL.Path == "/api/auth/status" || r.URL.Path == "/api/auth/setup" || r.URL.Path == "/api/auth/login") {
 			a.local.http(w, r)
 			return
 		}
@@ -369,7 +376,7 @@ func (a *gatewayApp) serveAuthenticated(w http.ResponseWriter, r *http.Request, 
 	auth := authenticate(r)
 	if !auth.ok {
 		path := r.URL.Path
-		if mode == "local" && (r.Method == "GET" || r.Method == "HEAD") && (path == "/" || publicFiles[path] || settingsPage.MatchString(path)) {
+		if (mode == "local" || mode == "webui-password" && auth.status == 401) && (r.Method == "GET" || r.Method == "HEAD") && (path == "/" || publicFiles[path] || settingsPage.MatchString(path)) {
 			a.asset(w, r, true)
 			return
 		}

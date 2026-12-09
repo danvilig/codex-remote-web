@@ -77,13 +77,14 @@ export function createSetupHandler({ service = new SetupService(), quick = new Q
             case '/api/setup/quick/stop': void quick.stop();json(res,202,quick.status());break;
             case '/api/setup/credential/forget': await service.forgetCredential(); json(res, 200, { forgotten: true }); break;
             case '/api/setup/credential/retry': service.restoreAttempted = false; await service.resume(); json(res, 200, service.status()); break;
-            case '/api/setup/connect': json(res, 200, { accounts: await service.connect(body.token) }); break;
+            case '/api/setup/connect': json(res, 200, { accounts: await service.connect(body.token, body.authMode) }); break;
             case '/api/setup/change/preview': json(res, 200, await service.previewConfiguration(body)); break;
             case '/api/setup/change/recover': service.startIdentityRecovery(); json(res, 202, service.status()); break;
             case '/api/setup/preview': json(res, 200, await service.preview(body)); break;
             case '/api/setup/apply': service.startApply(body.id); json(res, 202, service.status()); break;
             case '/api/setup/remove': service.startRemove(); json(res, 202, service.status()); break;
             case '/api/setup/doctor': json(res, 200, await service.diagnose()); break;
+            case '/api/setup/password/reset': json(res, 200, await service.resetPassword(body.password)); break;
             case '/api/setup/lock': service.disconnect(); session = null; json(res, 200, { locked: true }, { 'set-cookie': 'crw_setup_session=; HttpOnly; SameSite=Strict; Path=/api/setup; Max-Age=0' }); break;
             default: json(res, 404, { error: 'Unknown setup endpoint' });
           }

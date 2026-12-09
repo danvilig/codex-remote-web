@@ -48,6 +48,23 @@ test('preview is read-only; deployment preserves all other Tunnel routes and set
   service.startRemove(); await service.operation;
   expect(service.status().phase).toBe('removed'); expect(state.config.ingress[0].hostname).toBe('later.example.com'); expect(state.apps).toHaveLength(0); expect(state.dns).toHaveLength(0); expect(state.installed).toBe(false);
 }));
+test('WebUI password mode skips every Access API, creates an unwrapped Tunnel route and keeps the password out of the receipt', async () => fixture(async f => {
+  await f.service.disconnect();
+  await f.service.connect(TOKEN, 'password');
+  const body = { ...INPUT, authMode: 'password', email: '', sessionDays: 30, password: 'correct-horse-battery-staple', passwordConfirm: 'correct-horse-battery-staple' };
+  const preview = await f.service.preview(body);
+  expect(f.state.calls.some(call => call.path.includes('/access/'))).toBe(false);
+  expect(preview.changes.some(change => change.includes('Access application'))).toBe(false);
+  f.service.startApply(preview.id); await f.service.operation;
+  expect(f.service.status().phase).toBe('complete');
+  expect(f.state.apps).toHaveLength(0);
+  const receipt = await f.receipt();
+  expect(receipt.route.originRequest.access).toBeUndefined();
+  expect(JSON.stringify(receipt)).not.toContain('correct-horse-battery-staple');
+  expect(f.state.calls.some(call => call.path.includes('/access/'))).toBe(false);
+  f.service.startRemove(); await f.service.operation;
+  expect(f.service.status()).toMatchObject({ phase: 'removed', error: null });
+}));
 test('preview refuses existing resources, wildcard routes and unrelated zones', async () => fixture(async ({ service, state }) => {
   state.config.ingress.unshift({ hostname: '*.example.com', service: 'http://localhost:1' });
   await expect(service.preview(INPUT)).rejects.toThrow('already');

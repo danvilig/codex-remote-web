@@ -5,6 +5,9 @@ import { mkdir, readFile, writeFile, rename, rm, chmod } from 'node:fs/promises'
 import { existsSync } from 'node:fs';
 import { applicationRoot, gatewayCommand } from '../config/paths.js';
 import { SetupError } from './cloudflare.js';
+import { createStoredPassword } from '../auth/local.js';
+import { replaceStoredPassword, saveStoredPassword } from '../auth/password-store.ts';
+import { readPrivate } from '../desktop/private-store.js';
 const MARKER = '# Managed by Codex Remote Web setup v1';
 export async function atomicPrivate(path, value) {
   await mkdir(resolve(path, '..'), { recursive: true, mode: 0o700 });
@@ -103,7 +106,19 @@ export class NativeDeployment {
     for (const [key, value] of Object.entries(this.env)) if (key === 'CODEX_AUTH_PATH' || key.startsWith('CODEX_WEBUI_')) {
       if (!['CODEX_WEBUI_PASSWORD', 'CODEX_WEBUI_ACCESS_TOKEN', 'CODEX_WEBUI_AUTH_STORE'].includes(key)) values[key] = value;
     }
-    Object.assign(values, { HOST: '127.0.0.1', PORT: String(input.port), CODEX_WEBUI_AUTH_MODE: 'cloudflare-access', CODEX_WEBUI_PUBLIC_ORIGIN: `https://${input.hostname}`, CODEX_WEBUI_CF_ACCESS_TEAM_DOMAIN: access.teamDomain, CODEX_WEBUI_CF_ACCESS_AUD: access.aud, CODEX_WEBUI_CF_ACCESS_ALLOWED_EMAIL: input.email, CODEX_WEBUI_SETUP_PROBE: crypto.randomUUID() + crypto.randomUUID(), CODEX_WEBUI_CWD: this.env.CODEX_WEBUI_CWD || this.root, CODEX_WEBUI_REVIEW_ROOT: this.env.CODEX_WEBUI_REVIEW_ROOT || this.env.CODEX_WEBUI_CWD || this.root });
+    Object.assign(values, { HOST: '127.0.0.1', PORT: String(input.port), CODEX_WEBUI_AUTH_MODE: access.mode || 'cloudflare-access', CODEX_WEBUI_PUBLIC_ORIGIN: `https://${input.hostname}`, CODEX_WEBUI_SETUP_PROBE: crypto.randomUUID() + crypto.randomUUID(), CODEX_WEBUI_CWD: this.env.CODEX_WEBUI_CWD || this.root, CODEX_WEBUI_REVIEW_ROOT: this.env.CODEX_WEBUI_REVIEW_ROOT || this.env.CODEX_WEBUI_CWD || this.root });
+    if (access.mode === 'webui-password') {
+      values.CODEX_WEBUI_AUTH_STORE = access.passwordStore;
+      values.CODEX_WEBUI_AUTH_SESSION_DAYS = String(access.sessionDays);
+      delete values.CODEX_WEBUI_CF_ACCESS_TEAM_DOMAIN;
+      delete values.CODEX_WEBUI_CF_ACCESS_AUD;
+      delete values.CODEX_WEBUI_CF_ACCESS_ALLOWED_EMAIL;
+      const credential = { ...access.credential, owner: receipt.passwordOwner };
+      await persist();
+      saveStoredPassword(access.passwordStore, credential);
+    } else {
+      Object.assign(values, { CODEX_WEBUI_CF_ACCESS_TEAM_DOMAIN: access.teamDomain, CODEX_WEBUI_CF_ACCESS_AUD: access.aud, CODEX_WEBUI_CF_ACCESS_ALLOWED_EMAIL: input.email });
+    }
     const environment = Object.entries(values).map(([key, value]) => `${key}=${quote(value)}`).join('\n') + '\n';
     // EnvironmentFile is a systemd path directive: quotes become part of the
     // path here, so keep the absolute path unquoted and escape percent signs.
@@ -130,6 +145,28 @@ export class NativeDeployment {
     await this.run(['systemctl', '--user', 'restart', 'codex-remote-web.service']);
     await this.ready(receipt.input, receipt);
   }
+  async resetPassword(receipt, password) {
+    if (receipt.input.authMode !== 'password' || receipt.passwordStore !== join(this.directory, 'remote-password.json') || !receipt.passwordOwner) throw new SetupError('No managed WebUI password was found.', 409);
+    await this.assertOwned(receipt);
+    const previous = await readPrivate(receipt.passwordStore);
+    if (!previous) throw new SetupError('The WebUI password store is missing.', 409);
+    if (previous.owner !== receipt.passwordOwner) throw new SetupError('The WebUI password store changed. Reset stopped to preserve it.', 409);
+    const next = { ...createStoredPassword(password), owner: receipt.passwordOwner };
+    replaceStoredPassword(receipt.passwordStore, next);
+    try {
+      await this.run(['systemctl', '--user', 'restart', 'codex-remote-web.service']);
+      await this.ready(receipt.input, receipt);
+    } catch (error) {
+      try {
+        replaceStoredPassword(receipt.passwordStore, previous);
+        await this.run(['systemctl', '--user', 'restart', 'codex-remote-web.service']);
+        await this.ready(receipt.input, receipt);
+      } catch (rollbackError) {
+        throw new AggregateError([error, rollbackError], 'Password rotation and rollback failed.');
+      }
+      throw error;
+    }
+  }
   async restoreIdentity(receipt, persist) {
     const previous = receipt.identityChange;
     await this.assertOwned(receipt, [previous.local.environment]);
@@ -143,11 +180,14 @@ export class NativeDeployment {
       try {
         const response = await this.probe(`http://127.0.0.1:${input.port}/api/setup/ready`, { headers: { 'x-setup-probe': receipt.probe }, redirect: 'error', signal: AbortSignal.timeout(2000) });
         const data = await response.json();
-        if (response.status === 200 && data.mode === 'cloudflare-access' && data.publicOrigin === `https://${input.hostname}` && data.audience === receipt.aud && data.allowedEmail === input.email) return;
+        const matches = (receipt.input?.authMode || input.authMode) === 'password'
+          ? data.mode === 'webui-password' && data.audience === '' && data.allowedEmail === ''
+          : data.mode === 'cloudflare-access' && data.audience === receipt.aud && data.allowedEmail === input.email;
+        if (response.status === 200 && matches && data.publicOrigin === `https://${input.hostname}`) return;
       } catch {}
       await new Promise(resolve => setTimeout(resolve, 300));
     }
-    throw new SetupError('The native service did not confirm Access protection. The public route was not enabled.', 500);
+    throw new SetupError('The native service did not confirm the selected login protection. The public route was not enabled.', 500);
   }
   async rollback(receipt) {
     if (!receipt.local) return;

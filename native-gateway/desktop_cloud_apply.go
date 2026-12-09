@@ -23,7 +23,11 @@ func cloudPolicyValid(policy map[string]any, email string) bool {
 }
 
 func cloudRoute(input desktopRemoteInput, team, aud string) map[string]any {
-	return map[string]any{"hostname": input.Hostname, "service": fmt.Sprintf("http://127.0.0.1:%d", input.Port), "originRequest": map[string]any{"httpHostHeader": input.Hostname, "access": map[string]any{"required": true, "teamName": strings.Split(team, ".")[0], "audTag": []string{aud}}}}
+	route := map[string]any{"hostname": input.Hostname, "service": fmt.Sprintf("http://127.0.0.1:%d", input.Port), "originRequest": map[string]any{"httpHostHeader": input.Hostname}}
+	if input.AuthMode != "password" {
+		route["originRequest"].(map[string]any)["access"] = map[string]any{"required": true, "teamName": strings.Split(team, ".")[0], "audTag": []string{aud}}
+	}
+	return route
 }
 
 func cloudOwnDNS(record map[string]any, receipt *desktopDeploymentReceipt) bool {
@@ -145,9 +149,18 @@ func (a *desktopAgent) cloudInstallNative(ctx context.Context, r *desktopDeploym
 	env := environmentMap(desktopChildEnvironment(a.home, config))
 	env["CODEX_WEBUI_AUTH_MODE"] = "cloudflare-access"
 	env["CODEX_WEBUI_PUBLIC_ORIGIN"] = "https://" + r.Input.Hostname
-	env["CODEX_WEBUI_CF_ACCESS_TEAM_DOMAIN"] = r.TeamDomain
-	env["CODEX_WEBUI_CF_ACCESS_AUD"] = r.AUD
-	env["CODEX_WEBUI_CF_ACCESS_ALLOWED_EMAIL"] = r.Input.Email
+	if r.Input.AuthMode == "password" {
+		env["CODEX_WEBUI_AUTH_MODE"] = "webui-password"
+		env["CODEX_WEBUI_AUTH_STORE"] = r.AuthStore
+		env["CODEX_WEBUI_AUTH_SESSION_DAYS"] = fmt.Sprint(r.Input.SessionDays)
+		delete(env, "CODEX_WEBUI_CF_ACCESS_TEAM_DOMAIN")
+		delete(env, "CODEX_WEBUI_CF_ACCESS_AUD")
+		delete(env, "CODEX_WEBUI_CF_ACCESS_ALLOWED_EMAIL")
+	} else {
+		env["CODEX_WEBUI_CF_ACCESS_TEAM_DOMAIN"] = r.TeamDomain
+		env["CODEX_WEBUI_CF_ACCESS_AUD"] = r.AUD
+		env["CODEX_WEBUI_CF_ACCESS_ALLOWED_EMAIL"] = r.Input.Email
+	}
 	env["CODEX_WEBUI_SETUP_PROBE"] = r.Probe
 	data, err := json.Marshal(env)
 	if err != nil {
@@ -182,7 +195,11 @@ func cloudProtectedReady(ctx context.Context, r *desktopDeploymentReceipt) error
 			var data struct{ Mode, PublicOrigin, Audience, AllowedEmail string }
 			readErr := json.NewDecoder(io.LimitReader(response.Body, 8192)).Decode(&data)
 			response.Body.Close()
-			if readErr == nil && response.StatusCode == 200 && data.Mode == "cloudflare-access" && data.PublicOrigin == "https://"+r.Input.Hostname && data.Audience == r.AUD && data.AllowedEmail == r.Input.Email {
+			matches := data.Mode == "cloudflare-access" && data.Audience == r.AUD && data.AllowedEmail == r.Input.Email
+			if r.Input.AuthMode == "password" {
+				matches = data.Mode == "webui-password" && data.Audience == "" && data.AllowedEmail == ""
+			}
+			if readErr == nil && response.StatusCode == 200 && matches && data.PublicOrigin == "https://"+r.Input.Hostname {
 				return nil
 			}
 		}
@@ -192,7 +209,7 @@ func cloudProtectedReady(ctx context.Context, r *desktopDeploymentReceipt) error
 		case <-time.After(300 * time.Millisecond):
 		}
 	}
-	return desktopFailure(500, "", "The native service did not confirm Access protection. The public route was not enabled.")
+	return desktopFailure(500, "", "The native service did not confirm the selected login protection. The public route was not enabled.")
 }
 
 func cloudPublicCheck(ctx context.Context, host, team string) string {
@@ -224,8 +241,35 @@ func cloudPublicCheck(ctx context.Context, host, team string) string {
 	return "pending"
 }
 
+func (a *desktopAgent) cloudPasswordPublicCheck(ctx context.Context, host string) string {
+	if !desktopHostname.MatchString(host) {
+		return "pending"
+	}
+	client := &http.Client{Transport: a.managed.publicTransport, Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/api/auth/status", nil)
+	if err != nil {
+		return "pending"
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return "pending"
+	}
+	defer response.Body.Close()
+	var status struct {
+		Mode             string `json:"mode"`
+		PasswordRequired bool   `json:"passwordRequired"`
+	}
+	if response.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(response.Body, 8192)).Decode(&status) != nil || status.Mode != "webui-password" || !status.PasswordRequired {
+		return "pending"
+	}
+	return "password-required"
+}
+
 func (a *desktopAgent) cloudComplete(ctx context.Context, r *desktopDeploymentReceipt) {
 	verification := cloudPublicCheck(ctx, r.Input.Hostname, r.TeamDomain)
+	if r.Input.AuthMode == "password" {
+		verification = a.cloudPasswordPublicCheck(ctx, r.Input.Hostname)
+	}
 	a.managed.mu.Lock()
 	defer a.managed.mu.Unlock()
 	a.managed.phase = "complete"
@@ -258,6 +302,22 @@ func (a *desktopAgent) cloudApply(ctx context.Context, client desktopCloud, plan
 	}
 	r := &desktopDeploymentReceipt{Version: 1, Phase: "applying", Input: plan.Input, SourceInput: &plan.Input, AppName: "Codex Remote Web " + id, TeamDomain: snapshot.TeamDomain}
 	persist := func() error { return a.cloudSave(r) }
+	if r.Input.AuthMode == "password" {
+		if plan.Credential == nil {
+			return cloudConflict("Set the WebUI password in the local setup form before applying.")
+		}
+		r.AuthStore = filepath.Join(a.directory, "remote-password.json")
+		r.AuthStoreOwner = id
+		plan.Credential.Owner = id
+		if err := persist(); err != nil {
+			return err
+		}
+		if err := writePasswordRecordExclusive(r.AuthStore, plan.Credential); err != nil {
+			r.AuthStore, r.AuthStoreOwner, r.Phase = "", "", "removed"
+			return errors.Join(err, persist())
+		}
+		plan.Credential = nil
+	}
 	if err := persist(); err != nil {
 		return err
 	}
@@ -324,24 +384,26 @@ func (a *desktopAgent) cloudApply(ctx context.Context, client desktopCloud, plan
 			}
 			a.cloudStep("Dedicated Tunnel connected to this machine")
 		}
-		if err := cloudMakeApp(ctx, client, r); err != nil {
-			return err
+		if input.AuthMode != "password" {
+			if err := cloudMakeApp(ctx, client, r); err != nil {
+				return err
+			}
+			if err := persist(); err != nil {
+				return err
+			}
+			policies, err := cloudReadPolicies(ctx, client, r)
+			if err != nil {
+				return err
+			}
+			if len(policies) != 1 || !cloudPolicyValid(policies[0], input.Email) {
+				return cloudConflict("The Access policy does not match the selected single identity.")
+			}
+			r.Policy = policies[0]
+			if err := persist(); err != nil {
+				return err
+			}
+			a.cloudStep("Access application created")
 		}
-		if err := persist(); err != nil {
-			return err
-		}
-		policies, err := cloudReadPolicies(ctx, client, r)
-		if err != nil {
-			return err
-		}
-		if len(policies) != 1 || !cloudPolicyValid(policies[0], input.Email) {
-			return cloudConflict("The Access policy does not match the selected single identity.")
-		}
-		r.Policy = policies[0]
-		if err := persist(); err != nil {
-			return err
-		}
-		a.cloudStep("Access application created")
 		if err := a.cloudInstallNative(ctx, r, persist); err != nil {
 			return err
 		}
@@ -352,7 +414,8 @@ func (a *desktopAgent) cloudApply(ctx context.Context, client desktopCloud, plan
 		if err != nil {
 			return err
 		}
-		if fresh.TeamDomain != r.TeamDomain || !cloudSame(fresh.Config, snapshot.Config) || len(fresh.DNS) != 0 || len(fresh.Apps) != 1 || !cloudOwnApp(fresh.Apps[0], r) {
+		accessChanged := input.AuthMode != "password" && (fresh.TeamDomain != r.TeamDomain || len(fresh.Apps) != 1 || !cloudOwnApp(fresh.Apps[0], r))
+		if accessChanged || !cloudSame(fresh.Config, snapshot.Config) || len(fresh.DNS) != 0 {
 			return cloudConflict("Cloudflare configuration changed during setup. No route was added.")
 		}
 		if err := a.cloudWaitConnector(ctx, client, *input, create); err != nil {
@@ -421,6 +484,11 @@ func (a *desktopAgent) cloudCleanup(ctx context.Context, client desktopCloud, r 
 		return cloudConflict("The deployment receipt could not be verified. Cleanup stopped.")
 	}
 	base, appsPath, dnsPath, _, configPath := cloudAPPaths(r.Input)
+	if r.Input.AuthMode == "password" && r.AuthStore != "" {
+		if _, err := a.managedPasswordRecord(r); err != nil {
+			return err
+		}
+	}
 	if r.RouteIntent {
 		if !desktopResourceID.MatchString(r.Input.TunnelID) || r.Route == nil {
 			return cloudConflict("The protected route receipt is incomplete.")
@@ -464,29 +532,31 @@ func (a *desktopAgent) cloudCleanup(ctx context.Context, client desktopCloud, r 
 			}
 		}
 	}
-	apps, err := client.list(ctx, appsPath)
-	if err != nil {
-		return err
-	}
-	for _, app := range apps {
-		id := cloudString(app["id"])
-		if r.AppID != "" && id != r.AppID || r.AppID == "" && (cloudString(app["name"]) != r.AppName || cloudString(app["domain"]) != r.Input.Hostname) {
-			continue
+	if r.Input.AuthMode != "password" {
+		apps, err := client.list(ctx, appsPath)
+		if err != nil {
+			return err
 		}
-		if !desktopResourceID.MatchString(id) || r.AppID != "" && !cloudOwnApp(app, r) {
-			return cloudConflict("The Access app was edited. Cleanup stopped to preserve the change.")
-		}
-		if r.Policy != nil {
-			policies, err := cloudReadPolicies(ctx, client, r)
-			if err != nil {
+		for _, app := range apps {
+			id := cloudString(app["id"])
+			if r.AppID != "" && id != r.AppID || r.AppID == "" && (cloudString(app["name"]) != r.AppName || cloudString(app["domain"]) != r.Input.Hostname) {
+				continue
+			}
+			if !desktopResourceID.MatchString(id) || r.AppID != "" && !cloudOwnApp(app, r) {
+				return cloudConflict("The Access app was edited. Cleanup stopped to preserve the change.")
+			}
+			if r.Policy != nil {
+				policies, err := cloudReadPolicies(ctx, client, r)
+				if err != nil {
+					return err
+				}
+				if len(policies) != 1 || !cloudSame(policies[0], r.Policy) {
+					return cloudConflict("The Access policy was edited. Cleanup stopped to preserve the change.")
+				}
+			}
+			if err := client.result(ctx, http.MethodDelete, appsPath+"/"+id, nil, nil); err != nil {
 				return err
 			}
-			if len(policies) != 1 || !cloudSame(policies[0], r.Policy) {
-				return cloudConflict("The Access policy was edited. Cleanup stopped to preserve the change.")
-			}
-		}
-		if err := client.result(ctx, http.MethodDelete, appsPath+"/"+id, nil, nil); err != nil {
-			return err
 		}
 	}
 	if r.Local != nil {
@@ -503,6 +573,17 @@ func (a *desktopAgent) cloudCleanup(ctx context.Context, client desktopCloud, r 
 			}
 			a.protected.stop()
 			if err := removeDesktopFile(path); err != nil {
+				return err
+			}
+		}
+	}
+	if r.Input.AuthMode == "password" && r.AuthStore != "" {
+		record, err := a.managedPasswordRecord(r)
+		if err != nil {
+			return err
+		}
+		if record != nil {
+			if err := removeDesktopFile(r.AuthStore); err != nil {
 				return err
 			}
 		}
@@ -589,15 +670,24 @@ func (a *desktopAgent) cloudDoctor(ctx context.Context) (any, error) {
 	if valid {
 		input := r.Input
 		input.ConfirmLocal = true
-		if snapshot, err := a.cloudSnapshot(ctx, client, input, false); err == nil && len(snapshot.Apps) == 1 && cloudOwnApp(snapshot.Apps[0], r) && len(snapshot.DNS) == 1 && cloudOwnDNS(snapshot.DNS[0], r) {
+		if snapshot, err := a.cloudSnapshot(ctx, client, input, false); err == nil && len(snapshot.DNS) == 1 && cloudOwnDNS(snapshot.DNS[0], r) {
 			for _, rule := range cloudArray(snapshot.Config["ingress"]) {
 				if cloudSame(rule, r.Route) {
-					policies, err := cloudReadPolicies(ctx, client, r)
-					resources = err == nil && len(policies) == 1 && cloudPolicyValid(policies[0], r.Input.Email)
+					resources = r.Input.AuthMode == "password"
+					if r.Input.AuthMode != "password" && len(snapshot.Apps) == 1 && cloudOwnApp(snapshot.Apps[0], r) {
+						policies, err := cloudReadPolicies(ctx, client, r)
+						resources = err == nil && len(policies) == 1 && cloudPolicyValid(policies[0], r.Input.Email)
+					}
 					break
 				}
 			}
 		}
 	}
-	return map[string]any{"installed": true, "hostname": r.Input.Hostname, "phase": r.Phase, "checks": []map[string]any{{"label": "Native service requires Access", "ok": protected}, {"label": "Cloudflare resources match this deployment", "ok": resources}, {"label": "Public address redirects to Access login", "ok": valid && cloudPublicCheck(ctx, r.Input.Hostname, r.TeamDomain) == "login-required"}}}, nil
+	publicLogin := valid && cloudPublicCheck(ctx, r.Input.Hostname, r.TeamDomain) == "login-required"
+	label := "Native service requires Access"
+	if r.Input.AuthMode == "password" {
+		label = "Native service requires WebUI password"
+		publicLogin = valid && a.cloudPasswordPublicCheck(ctx, r.Input.Hostname) == "password-required"
+	}
+	return map[string]any{"installed": true, "hostname": r.Input.Hostname, "phase": r.Phase, "checks": []map[string]any{{"label": label, "ok": protected}, {"label": "Cloudflare resources match this deployment", "ok": resources}, {"label": "Public address requires login", "ok": publicLogin}}}, nil
 }

@@ -168,8 +168,19 @@ func (s *headlessSystemd) install(ctx context.Context, r *desktopDeploymentRecei
 	}
 	r.Probe = randomSecret(32)
 	values["HOST"], values["PORT"], values["CODEX_WEBUI_AUTH_MODE"] = "127.0.0.1", fmt.Sprint(r.Input.Port), "cloudflare-access"
-	values["CODEX_WEBUI_PUBLIC_ORIGIN"], values["CODEX_WEBUI_CF_ACCESS_ALLOWED_EMAIL"] = "https://"+r.Input.Hostname, r.Input.Email
-	values["CODEX_WEBUI_CF_ACCESS_TEAM_DOMAIN"], values["CODEX_WEBUI_CF_ACCESS_AUD"], values["CODEX_WEBUI_SETUP_PROBE"] = r.TeamDomain, r.AUD, r.Probe
+	values["CODEX_WEBUI_PUBLIC_ORIGIN"] = "https://" + r.Input.Hostname
+	values["CODEX_WEBUI_SETUP_PROBE"] = r.Probe
+	if r.Input.AuthMode == "password" {
+		values["CODEX_WEBUI_AUTH_MODE"] = "webui-password"
+		values["CODEX_WEBUI_AUTH_STORE"] = r.AuthStore
+		values["CODEX_WEBUI_AUTH_SESSION_DAYS"] = fmt.Sprint(r.Input.SessionDays)
+		for _, key := range []string{"CODEX_WEBUI_CF_ACCESS_TEAM_DOMAIN", "CODEX_WEBUI_CF_ACCESS_AUD", "CODEX_WEBUI_CF_ACCESS_ALLOWED_EMAIL"} {
+			delete(values, key)
+		}
+	} else {
+		values["CODEX_WEBUI_CF_ACCESS_ALLOWED_EMAIL"] = r.Input.Email
+		values["CODEX_WEBUI_CF_ACCESS_TEAM_DOMAIN"], values["CODEX_WEBUI_CF_ACCESS_AUD"] = r.TeamDomain, r.AUD
+	}
 	values["CODEX_WEBUI_CWD"] = getenvDefault("CODEX_WEBUI_CWD", s.root)
 	values["CODEX_WEBUI_REVIEW_ROOT"] = getenvDefault("CODEX_WEBUI_REVIEW_ROOT", values["CODEX_WEBUI_CWD"])
 	keys := make([]string, 0, len(values))
@@ -226,6 +237,9 @@ func (s *headlessSystemd) assertOwned(local *desktopOwnedEnvironment, alternativ
 }
 
 func (s *headlessSystemd) updatedEnvironment(old, next *desktopDeploymentReceipt) (string, error) {
+	if next.Input.AuthMode == "password" || old.Input.AuthMode == "password" {
+		return "", cloudConflict("Password deployment settings cannot be edited yet. Remove and configure the deployment again.")
+	}
 	values := map[string]string{"PORT": fmt.Sprint(next.Input.Port), "CODEX_WEBUI_PUBLIC_ORIGIN": "https://" + next.Input.Hostname, "CODEX_WEBUI_CF_ACCESS_TEAM_DOMAIN": next.TeamDomain, "CODEX_WEBUI_CF_ACCESS_AUD": next.AUD, "CODEX_WEBUI_CF_ACCESS_ALLOWED_EMAIL": next.Input.Email}
 	lines := strings.Split(old.Local.Environment, "\n")
 	for index, line := range lines {

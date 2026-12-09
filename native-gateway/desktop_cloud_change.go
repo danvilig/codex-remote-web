@@ -123,6 +123,9 @@ func (a *desktopAgent) cloudPreviewChange(ctx context.Context, client desktopClo
 	if old == nil || old.Phase != "complete" || desktopPendingChange(old.ConfigurationChange) || desktopPendingChange(old.IdentityChange) {
 		return nil, cloudConflict("Complete or recover the managed deployment before changing its configuration.")
 	}
+	if old.Input.AuthMode == "password" {
+		return nil, cloudConflict("Password deployments cannot be edited yet. Remove this deployment and configure it again with the chosen settings.")
+	}
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(body, &fields) != nil || fields == nil {
 		return nil, desktopFailure(400, "", "Select a valid Cloudflare resource.")

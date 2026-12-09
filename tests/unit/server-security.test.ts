@@ -2,9 +2,17 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { createPasswordSession, createStoredPassword, isAllowedBrowserRpcMethod, isRequestAuthorized, parseCookieHeader, resolvePublicAsset, storedPasswordSessionSecret, verifyPasswordSession, verifyStoredPassword } from "../../src/server/auth/local.js";
+import { createPasswordSession, createStoredPassword, fixedPasswordOriginAllowed, isAllowedBrowserRpcMethod, isRequestAuthorized, parseCookieHeader, resolvePublicAsset, storedPasswordSessionSecret, verifyPasswordSession, verifyStoredPassword } from "../../src/server/auth/local.js";
 
 describe("WebUI server security boundary", () => {
+  test("fixed-domain password mode pins HTTPS host and Origin and limits cross-site navigation", () => {
+    const origin = "https://workspace.fixture.example";
+    expect(fixedPasswordOriginAllowed({ hostHeader: "workspace.fixture.example", origin, fetchSite: "none", method: "GET", pathname: "/" }, origin)).toBe(true);
+    expect(fixedPasswordOriginAllowed({ hostHeader: "attacker.fixture.example", origin, fetchSite: "same-origin", method: "GET", pathname: "/" }, origin)).toBe(false);
+    expect(fixedPasswordOriginAllowed({ hostHeader: "workspace.fixture.example", origin: "https://attacker.fixture.example", fetchSite: "same-origin", method: "POST", pathname: "/api/auth/login" }, origin)).toBe(false);
+    expect(fixedPasswordOriginAllowed({ hostHeader: "workspace.fixture.example", origin, fetchSite: "cross-site", method: "POST", pathname: "/api/auth/login" }, origin)).toBe(false);
+    expect(fixedPasswordOriginAllowed({ hostHeader: "workspace.fixture.example", origin, fetchSite: "cross-site", method: "GET", pathname: "/api/config" }, origin)).toBe(false);
+  });
   test("allows only the RPC methods used by the browser client", () => {
     for (const method of ["model/list", "permissionProfile/list", "account/logout", "thread/list", "thread/read", "thread/delete", "thread/unarchive", "thread/resume", "thread/turns/list", "host/thread/live", "host/requests/list", "thread/start", "turn/start", "turn/steer", "turn/interrupt"]) {
       expect(isAllowedBrowserRpcMethod(method)).toBe(true);

@@ -1,6 +1,6 @@
 # Cloudflare Access 部署准备
 
-主线是原生 Bun 服务 + 现有 cloudflared，面向单个受信任个人。此版本已完成隔离测试、真实域名 Access 登录与公网工作区连通验证，也已验证受保护 Quick Tunnel。服务随主机重启恢复和实际撤销时效应在目标部署中单独检查。本文不包含实际部署的域名或凭据，执行步骤会修改所选部署。以下大写值都是占位符，不能直接用于上线。
+固定域名远程接入使用 Cloudflare Tunnel。用户可选择 WebUI 密码登录，无需创建 Zero Trust 组织，或选择 Cloudflare Access 邮箱验证码。Access 模式需要在 Cloudflare 配置 Zero Trust 组织与登录方式。两种登录模式均让源站只监听 loopback，并由应用验证 HTTP、SSE 和 WebSocket 会话。密码模式的凭据以 scrypt 哈希存于权限受限的本机文件，Cookie 的有效期由用户选 7 天或 30 天。无域名临时访问继续使用受保护 Quick Tunnel 邮箱验证码。本文不包含实际部署的域名或凭据。
 
 ## 网页向导
 

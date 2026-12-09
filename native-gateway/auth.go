@@ -28,13 +28,18 @@ type passwordRecord struct {
 	Algorithm string `json:"algorithm"`
 	Salt      string `json:"salt"`
 	Hash      string `json:"hash"`
+	Owner     string `json:"owner,omitempty"`
 }
 
 type localAuthenticator struct {
-	mu              sync.Mutex
-	loopback        bool
-	store, explicit string
-	credential      *passwordRecord
+	mu                 sync.Mutex
+	loopback           bool
+	store, explicit    string
+	mode, origin, host string
+	ttl                time.Duration
+	credential         *passwordRecord
+	loginWindow        time.Time
+	loginAttempts      int
 }
 
 type authResult struct {
@@ -56,10 +61,27 @@ func randomSecret(size int) string {
 }
 
 func loadLocalAuth(store, secret string, loopback bool) (*localAuthenticator, error) {
-	a := &localAuthenticator{loopback: loopback, store: store, explicit: secret}
-	if secret == "" {
+	a := &localAuthenticator{loopback: loopback, store: store, explicit: secret, mode: "local", ttl: passwordTTL}
+	if mode := os.Getenv("CODEX_WEBUI_AUTH_MODE"); mode == "webui-password" {
+		origin := strings.TrimSpace(os.Getenv("CODEX_WEBUI_PUBLIC_ORIGIN"))
+		public, valid := exactHTTPSOrigin(origin)
+		if !loopback || !valid || len(origin) > 1024 {
+			return nil, errors.New("Invalid WebUI password configuration")
+		}
+		a.mode, a.origin, a.host = mode, origin, public.Host
+		a.explicit = ""
+		switch os.Getenv("CODEX_WEBUI_AUTH_SESSION_DAYS") {
+		case "7":
+			a.ttl = 7 * 24 * time.Hour
+		case "30":
+			a.ttl = 30 * 24 * time.Hour
+		default:
+			return nil, errors.New("Invalid WebUI password session duration")
+		}
+	}
+	if a.explicit == "" {
 		err := a.reload()
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err != nil && (a.mode == "webui-password" || !errors.Is(err, os.ErrNotExist)) {
 			return nil, err
 		}
 	}
@@ -67,7 +89,11 @@ func loadLocalAuth(store, secret string, loopback bool) (*localAuthenticator, er
 }
 
 func (a *localAuthenticator) reload() error {
-	raw, err := os.ReadFile(a.store)
+	read := os.ReadFile
+	if a.mode == "webui-password" {
+		read = func(path string) ([]byte, error) { return readDesktopFile(path, true) }
+	}
+	raw, err := read(a.store)
 	if err != nil {
 		return err
 	}
@@ -135,10 +161,15 @@ func sameOrigin(r *http.Request, origin string) bool {
 
 func (a *localAuthenticator) authenticate(r *http.Request) authResult {
 	origin := requestOrigin(r)
-	if r.Header.Get("Sec-Fetch-Site") == "cross-site" || !sameOrigin(r, origin) {
+	if a.mode == "webui-password" {
+		origin = a.origin
+		if !remoteOriginAllowed(r, a.host, a.origin) {
+			return authResult{status: 403, code: "AUTH_FORBIDDEN"}
+		}
+	} else if r.Header.Get("Sec-Fetch-Site") == "cross-site" || !sameOrigin(r, origin) {
 		return authResult{status: 403, code: "AUTH_FORBIDDEN"}
 	}
-	if directLoopback(r) {
+	if a.mode != "webui-password" && directLoopback(r) {
 		return authResult{ok: true, origin: origin}
 	}
 	a.mu.Lock()
@@ -147,7 +178,7 @@ func (a *localAuthenticator) authenticate(r *http.Request) authResult {
 	if secret != "" {
 		bearer, isBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		username, password, basic := r.BasicAuth()
-		if (isBearer && equalSecret(bearer, secret)) || (basic && username == "codex" && equalSecret(password, secret)) {
+		if a.mode != "webui-password" && ((isBearer && equalSecret(bearer, secret)) || (basic && username == "codex" && equalSecret(password, secret))) {
 			return authResult{ok: true, origin: origin}
 		}
 		if cookie, err := r.Cookie(passwordCookie); err == nil {
@@ -168,36 +199,63 @@ func passwordHash(password, salt string) (string, error) {
 }
 
 func (a *localAuthenticator) save(password string) error {
-	salt := randomSecret(16)
-	hash, err := passwordHash(password, salt)
+	record, err := newPasswordRecord(password)
 	if err != nil {
 		return err
 	}
-	record := passwordRecord{Version: 1, Algorithm: "scrypt", Salt: salt, Hash: hash}
-	if err = os.MkdirAll(filepath.Dir(a.store), 0700); err != nil {
+	if err := writePasswordRecordExclusive(a.store, record); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(a.store, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	a.credential = record
+	return nil
+}
+
+func newPasswordRecord(password string) (*passwordRecord, error) {
+	salt := randomSecret(16)
+	hash, err := passwordHash(password, salt)
+	if err != nil {
+		return nil, err
+	}
+	return &passwordRecord{Version: 1, Algorithm: "scrypt", Salt: salt, Hash: hash}, nil
+}
+
+func writePasswordRecordExclusive(path string, record *passwordRecord) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
 	err = json.NewEncoder(f).Encode(record)
+	if err == nil {
+		err = f.Sync()
+	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
-	if err == nil {
-		a.credential = &record
+	if err != nil {
+		_ = os.Remove(path)
 	}
 	return err
 }
 
 func (a *localAuthenticator) http(w http.ResponseWriter, r *http.Request) {
 	status := a.authenticate(r)
+	if a.mode == "webui-password" && (status.status == 403 || r.URL.Path == "/api/auth/setup") {
+		http.NotFound(w, r)
+		return
+	}
 	if r.URL.Path == "/api/auth/status" {
 		a.mu.Lock()
 		configured := a.secret() != ""
 		a.mu.Unlock()
-		jsonReply(w, 200, map[string]any{"mode": "local", "expiresAt": nil, "authenticated": status.ok, "passwordRequired": configured, "setupRequired": !configured && !a.loopback && !status.ok})
+		passwordRequired := configured || a.mode == "webui-password"
+		var expiresAt any
+		if a.mode == "webui-password" && !status.expires.IsZero() {
+			expiresAt = status.expires.UnixMilli()
+		}
+		jsonReply(w, 200, map[string]any{"mode": a.mode, "expiresAt": expiresAt, "authenticated": status.ok, "passwordRequired": passwordRequired, "setupRequired": !configured && !a.loopback && !status.ok})
 		return
 	}
 	if r.Method != "POST" {
@@ -205,7 +263,7 @@ func (a *localAuthenticator) http(w http.ResponseWriter, r *http.Request) {
 		jsonReply(w, 405, map[string]string{"error": "Method not allowed"})
 		return
 	}
-	if status.status == 403 {
+	if status.status == 403 || a.mode == "webui-password" && r.Header.Get("Origin") != a.origin {
 		jsonReply(w, 403, map[string]string{"error": "Password request was rejected"})
 		return
 	}
@@ -237,6 +295,18 @@ func (a *localAuthenticator) http(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
+		if a.mode == "webui-password" {
+			now := time.Now()
+			if !now.Before(a.loginWindow) {
+				a.loginWindow, a.loginAttempts = now.Add(time.Minute), 0
+			}
+			if a.loginAttempts >= 12 {
+				w.Header().Set("Retry-After", "60")
+				jsonReply(w, 429, map[string]string{"error": "Too many login attempts. Try again in a minute."})
+				return
+			}
+			a.loginAttempts++
+		}
 		valid := a.explicit != "" && equalSecret(a.explicit, body.Password)
 		if a.credential != nil {
 			hash, err := passwordHash(body.Password, a.credential.Salt)
@@ -246,8 +316,13 @@ func (a *localAuthenticator) http(w http.ResponseWriter, r *http.Request) {
 			jsonReply(w, 401, map[string]string{"error": "Incorrect password"})
 			return
 		}
+		a.loginAttempts = 0
 	}
-	payload := strconv.FormatInt(time.Now().Add(passwordTTL).UnixMilli(), 10) + "." + randomSecret(24)
-	http.SetCookie(w, &http.Cookie{Name: passwordCookie, Value: payload + "." + signature(payload, a.secret()), Path: "/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, MaxAge: int(passwordTTL / time.Second)})
+	ttl := a.ttl
+	if ttl == 0 {
+		ttl = passwordTTL
+	}
+	payload := strconv.FormatInt(time.Now().Add(ttl).UnixMilli(), 10) + "." + randomSecret(24)
+	http.SetCookie(w, &http.Cookie{Name: passwordCookie, Value: payload + "." + signature(payload, a.secret()), Path: "/", HttpOnly: true, Secure: r.TLS != nil || a.mode == "webui-password", SameSite: http.SameSiteStrictMode, MaxAge: int(ttl / time.Second)})
 	jsonReply(w, 200, map[string]bool{"ok": true})
 }

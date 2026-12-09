@@ -4,7 +4,7 @@
 
 **把本机 Codex 工作区连接到公网，在电脑、平板和手机上继续开发。**
 
-使用 **Cloudflare Tunnel + Access** 的自托管浏览器工作区：通过网页配置远程访问，在其他设备上继续会话、查看工具进度、处理审批和编辑项目文件。
+使用 **Cloudflare Tunnel** 的自托管浏览器工作区。配置远程访问时，可选择 WebUI 密码或 Cloudflare Access 登录，随后在其他设备上继续会话、查看工具进度、处理审批和编辑项目文件。WebUI 密码登录无需配置 Cloudflare Zero Trust；Cloudflare Access 邮箱验证码需要。
 
 > **0.2.1 Beta.1 候选说明：** 当前分支准备 **0.2.1-beta.1**，改进会话加载速度及桌面和移动端工作区。详见 [0.2.1 Beta.1 发布说明](docs/releases/0.2.1-beta.1.md)。
 
@@ -132,14 +132,14 @@ WebUI 默认连接本机共享 App Server；socket 尚未就绪时等待，旧�
 | 方式 | 固定域名访问 | 无域名临时访问 |
 | --- | --- | --- |
 | 地址 | 自己的域名或子域名 | 自动分配的临时 HTTPS 地址 |
-| 登录保护 | Cloudflare Access，指定唯一邮箱 | 邮件验证码，指定唯一邮箱 |
-| 前置条件 | Cloudflare 账户、已托管域名、API Token 和 cloudflared；由桌面应用或 Linux 用户级 systemd 管理 | 支持 `--allowed-mail` 的 cloudflared |
-| 配置入口 | 开始配置 → 选择 Tunnel 与域名 → 预览 → 应用 | 无域名临时访问 → 填写邮箱 → 启动 |
+| 登录保护 | WebUI 密码，或 Cloudflare Access 邮箱验证码 | 邮件验证码，指定唯一邮箱 |
+| 前置条件 | Cloudflare 账户、已托管域名、按登录方式配置权限的 API Token 和 cloudflared；由桌面应用或 Linux 用户级 systemd 管理 | 支持 `--allowed-mail` 的 cloudflared |
+| 配置入口 | 开始配置 → 选择登录方式 → 选择 Tunnel 与域名 → 预览 → 应用 | 无域名临时访问 → 填写邮箱 → 启动 |
 | 生命周期 | 桌面应用管理的后台网关/连接器，或 Linux 用户服务 | 随网关和连接器运行；停止后需重新生成地址 |
 
 固定域名向导支持识别本机连接器、复用或新建 Tunnel、子域名及根域名 `@` 输入，以及后续域名、Tunnel 和邮箱调整。默认使用独立的 `127.0.0.1:8900` 受保护网关，保留本地工作区。macOS/Windows/Linux 由桌面应用管理该网关和连接器；无桌面的自动服务部署使用 Linux 用户级 systemd。
 
-新建固定域名 Access 应用采用 **30 天（`720h`）应用会话**，Cookie 设置为 HttpOnly、SameSite=Lax。升级 WebUI 不会修改已有应用；管理员可按需另行调整云端设置。较短的策略/全局/客户端有效期、撤销、退出或清除 Cookie 都可能要求提前重新登录。此变化不影响临时地址的邮箱验证码认证。迁移说明见[Cloudflare 部署文档](docs/deployment/CLOUDFLARE.md)。
+固定域名配置时先选择 WebUI 密码或 Cloudflare Access 邮箱验证码。密码模式无需创建 Zero Trust 组织，密码只在本机配置界面输入，服务端以 scrypt 哈希保存。会话可选 7 天或 30 天，也可在本机管理中更改密码并撤销已有会话。Access 模式要求已配置 Cloudflare Zero Trust 组织和邮箱登录方式，新建 Access 应用采用 **30 天（`720h`）应用会话**，Cookie 设置为 HttpOnly、SameSite=Lax。升级 WebUI 会保留已有部署的登录方式。临时地址仍由受保护 Quick Tunnel 提供邮箱验证码认证。详见[Cloudflare 部署文档](docs/deployment/CLOUDFLARE.md)。
 
 也可以仅启动配置网页，不启动 Codex App Server：
 

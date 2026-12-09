@@ -41,6 +41,8 @@ func loadAccessAuth(host string) (*accessAuthenticator, error) {
 	switch os.Getenv("CODEX_WEBUI_AUTH_MODE") {
 	case "", "local":
 		return nil, nil
+	case "webui-password":
+		return nil, nil
 	case "cloudflare-access":
 	default:
 		return nil, errors.New("Invalid CODEX_WEBUI_AUTH_MODE")

@@ -8,24 +8,29 @@ import { mkdir, rm, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { CloudflareClient, SetupError, resourceId, setupInput, matchesHost } from './cloudflare.js';
 import { NativeDeployment, atomicPrivate, readOptional } from './deployment.js';
+import { createStoredPassword } from '../auth/local.js';
+import { readPrivate } from '../desktop/private-store.js';
 export class SetupService {
   constructor({ deployment = new NativeDeployment(), clientFactory = token => new CloudflareClient(token), publicProbe = fetch, connectorIds = localConnectorIds, credentials } = {}) {
     this.deployment = deployment; this.clientFactory = clientFactory; this.publicProbe = publicProbe; this.connectorIds = connectorIds;
     this.credentials = credentials || new SetupCredentials(deployment.directory);
     this.savedCredential = false; this.restoreAttempted = false; this.credentialError = null;
-    this.client = null; this.plan = null; this.accounts = []; this.busy = false;
+    this.client = null; this.plan = null; this.accounts = []; this.busy = false; this.authMode = '';
     this.progress = { phase: 'idle', steps: [], error: null };
   }
   async receipt() { const data = await readOptional(this.deployment.receiptPath); return data ? JSON.parse(data) : null; }
   async save(receipt) { await atomicPrivate(this.deployment.receiptPath, JSON.stringify(receipt, null, 2) + '\n'); }
   lock() { if (this.busy) throw new SetupError('A setup operation is already running.', 409); }
   requireClient() { if (!this.client) throw new SetupError('Connect your Cloudflare account again.', 401); return this.client; }
-  async connect(token) {
+  async connect(token, authMode = 'cloudflare-access') {
     this.lock(); const client = this.clientFactory(token);
+    if (!['password', 'cloudflare-access'].includes(authMode)) throw new SetupError('Choose a login method before connecting Cloudflare.');
+    const receipt = await this.receipt();
+    if (receipt && receipt.phase !== 'removed' && (receipt.input.authMode === 'password') !== (authMode === 'password')) throw new SetupError('Use a Cloudflare token for the login method of the current deployment.', 409);
     const accounts = await client.list('/accounts');
-    await this.credentials.save(token);
+    await this.credentials.save(token, authMode);
     this.savedCredential = true; this.restoreAttempted = true; this.credentialError = null;
-    this.client = client; this.plan = null;
+    this.client = client; this.plan = null; this.authMode = authMode;
     this.accounts = accounts.map(({ id, name }) => ({ id, name }));
     return this.accounts;
   }
@@ -34,23 +39,26 @@ export class SetupService {
     if (this.client || this.busy || this.restoreAttempted) return;
     this.restoreAttempted = true;
     try {
-      const token = await this.credentials.read(); this.savedCredential = !!token;
-      if (!token) return;
-      const client = this.clientFactory(token), accounts = await client.list('/accounts');
-      this.accounts = accounts.map(({ id, name }) => ({ id, name })); this.client = client; this.credentialError = null;
+      const saved = await this.credentials.readRecord(); this.savedCredential = !!saved;
+      if (!saved) return;
+      const client = this.clientFactory(saved.token), accounts = await client.list('/accounts');
+      this.accounts = accounts.map(({ id, name }) => ({ id, name })); this.client = client; this.authMode = saved.authMode; this.credentialError = null;
     } catch (error) {
       this.savedCredential = true;
       this.credentialError = error instanceof SetupError ? error.message : 'The saved management token could not connect. Retry or replace it.';
     }
   }
-  async forgetCredential() { this.disconnect(); await this.credentials.forget(); this.savedCredential = false; }
+  async forgetCredential() { this.disconnect(); await this.credentials.forget(); this.savedCredential = false; this.authMode = ''; }
 
-  async discover(accountId) {
+  async discover(accountId, authMode = this.authMode) {
     this.lock(); const client = this.requireClient(), id = resourceId(accountId);
-    const [zones, tunnels, org] = await Promise.all([
-      client.list(`/zones?account.id=${id}`), client.list(`/accounts/${id}/cfd_tunnel?is_deleted=false`), client.result(`/accounts/${id}/access/organizations`),
-    ]);
-    if (!/^[a-z0-9-]+\.cloudflareaccess\.com$/.test(org.auth_domain || '')) throw new SetupError('Complete Zero Trust onboarding and configure a login method in Cloudflare first.');
+    const [zones, tunnels] = await Promise.all([client.list(`/zones?account.id=${id}`), client.list(`/accounts/${id}/cfd_tunnel?is_deleted=false`)]);
+    let teamDomain = '';
+    if (authMode !== 'password') {
+      const org = await client.result(`/accounts/${id}/access/organizations`);
+      if (!/^[a-z0-9-]+\.cloudflareaccess\.com$/.test(org.auth_domain || '')) throw new SetupError('Complete Zero Trust onboarding and configure a login method in Cloudflare first.');
+      teamDomain = org.auth_domain;
+    }
     const localIds = await this.connectorIds();
     const choices = tunnels.filter(item => item.remote_config && !item.deleted_at);
     const annotated = [];
@@ -61,24 +69,24 @@ export class SetupService {
     })));
     let createAvailable = true;
     try { await this.deployment.connectorPreflight(); } catch { createAvailable = false; }
-    return { zones: zones.map(({ id, name }) => ({ id, name })), tunnels: annotated, createAvailable, teamDomain: org.auth_domain };
+    return { zones: zones.map(({ id, name }) => ({ id, name })), tunnels: annotated, createAvailable, teamDomain };
   }
   async snapshot(input) {
     const client = this.requireClient(), base = `/accounts/${input.accountId}`;
     const create = input.tunnelMode === 'create';
     const [zone, tunnel, config, apps, dns, org, connections] = await Promise.all([
       client.result(`/zones/${input.zoneId}`), create ? null : client.result(`${base}/cfd_tunnel/${input.tunnelId}`), create ? { config: { ingress: [{ service: 'http_status:404' }] } } : client.result(`${base}/cfd_tunnel/${input.tunnelId}/configurations`),
-      client.list(`${base}/access/apps`), client.list(`/zones/${input.zoneId}/dns_records?name=${encodeURIComponent(input.hostname)}`), client.result(`${base}/access/organizations`), create ? [] : client.result(`${base}/cfd_tunnel/${input.tunnelId}/connections`),
+      input.authMode === 'password' ? [] : client.list(`${base}/access/apps`), client.list(`/zones/${input.zoneId}/dns_records?name=${encodeURIComponent(input.hostname)}`), input.authMode === 'password' ? { auth_domain: '' } : client.result(`${base}/access/organizations`), create ? [] : client.result(`${base}/cfd_tunnel/${input.tunnelId}/connections`),
     ]);
     if (zone.account?.id !== input.accountId || !(input.hostname === zone.name || input.hostname.endsWith(`.${zone.name}`))) throw new SetupError('The hostname must belong to the selected account and zone.');
     if (!create && (!tunnel.remote_config || tunnel.deleted_at || tunnel.status !== 'healthy')) throw new SetupError('Select a healthy, remotely managed Tunnel.');
     if (!Array.isArray(config.config?.ingress) || !config.config.ingress.length) throw new SetupError('The Tunnel has no usable ingress configuration.');
-    if (!/^[a-z0-9-]+\.cloudflareaccess\.com$/.test(org.auth_domain || '')) throw new SetupError('Cloudflare Team Domain is not configured.');
+    if (input.authMode !== 'password' && !/^[a-z0-9-]+\.cloudflareaccess\.com$/.test(org.auth_domain || '')) throw new SetupError('Cloudflare Team Domain is not configured.');
     const relevantApps = apps.filter(app => matchesHost(app.domain, input.hostname) || (app.destinations || []).some(item => matchesHost(item.uri, input.hostname)));
     const identity = create ? null : connectorSummary(connections, await this.connectorIds());
     if (identity?.multipleLocations) throw new SetupError('This Tunnel has connectors on other machines too. Create a dedicated local Tunnel for this loopback service.');
     if (!create && !identity.local && !input.confirmLocal) throw new SetupError('The Tunnel could not be matched to this machine. Confirm its connector runs here, or create a dedicated Tunnel.');
-    return { config: config.config, apps: relevantApps, dns, teamDomain: org.auth_domain, identity };
+    return { config: config.config, apps: relevantApps, dns, teamDomain: org.auth_domain || '', identity };
   }
   async preview(raw) {
     this.lock();
@@ -87,8 +95,13 @@ export class SetupService {
       try { raw = { ...raw, hostname: hostnameFor(raw.subdomain, zone.name) }; } catch (error) { throw new SetupError(error.message); }
     }
     const input = setupInput(raw), receipt = await this.receipt();
+    if (input.authMode !== this.authMode) throw new SetupError('Reconnect Cloudflare after choosing the login method.');
+    const password = String(raw.password || '');
+    if (input.authMode === 'password' && (password.length < 12 || password.length > 256)) throw new SetupError('The WebUI password must be between 12 and 256 characters.');
+    if (input.authMode === 'password' && password !== String(raw.passwordConfirm || '')) throw new SetupError('Passwords do not match.');
     if (receipt && receipt.phase !== 'removed') {
-      if (receipt.phase === 'complete' && digest(receipt.sourceInput || receipt.input) === digest(input)) {
+      const previous = receipt.sourceInput || receipt.input;
+      if (receipt.phase === 'complete' && digest({ ...previous, authMode: previous.authMode || 'cloudflare-access' }) === digest(input)) {
         this.plan = null; return { installed: true, hostname: input.hostname, changes: [], message: 'This workspace is already configured. Run diagnostics or remove the managed deployment.' };
       }
       throw new SetupError('A managed deployment already exists. Run diagnostics or remove it before changing the installation.', 409);
@@ -96,19 +109,19 @@ export class SetupService {
     await this.deployment.preflight(input.port, false);
     if (input.tunnelMode === 'create') await this.deployment.connectorPreflight();
     const snapshot = await this.snapshot(input);
-    if (snapshot.apps.length || snapshot.dns.length || snapshot.config.ingress.some(rule => matchesHost(rule.hostname, input.hostname))) throw new SetupError('This hostname already has an Access app, DNS record or Tunnel rule. Choose an unused subdomain to preserve existing resources.', 409);
+    if (snapshot.apps.length || snapshot.dns.length || snapshot.config.ingress.some(rule => matchesHost(rule.hostname, input.hostname))) throw new SetupError('This hostname already has a conflicting Access app, DNS record or Tunnel rule. Choose an unused subdomain to preserve existing resources.', 409);
     if (snapshot.config.ingress.at(-1)?.hostname || snapshot.config.ingress.at(-1)?.path) throw new SetupError('The Tunnel must end with a catch-all ingress rule.');
     const id = randomUUID();
-    this.plan = { id, input, snapshot, expiresAt: Date.now() + 600000 };
+    this.plan = { id, input, snapshot, credential: input.authMode === 'password' ? createStoredPassword(password) : null, expiresAt: Date.now() + 600000 };
     return { id, hostname: input.hostname, expiresAt: this.plan.expiresAt, changes: [
       ...(input.tunnelMode === 'create' ? ['Create a dedicated Tunnel and install a local connector without changing existing connectors.'] : []),
-      'Create an Access application allowing only the selected email.',
+      ...(input.authMode === 'password' ? ['Install and verify WebUI password authentication on a protected local service.'] : ['Create an Access application allowing only the selected email.']),
       'Install and start a protected user service on the selected loopback port.',
       'Add one protected route while preserving the existing Tunnel configuration.',
       'Create a proxied DNS record and check the public login boundary.',
     ], service: `127.0.0.1:${input.port}`, teamDomain: snapshot.teamDomain };
   }
-  status() { return { ...this.progress, connected: !!this.client, accounts: this.accounts, savedCredential: this.savedCredential, credentialError: this.credentialError }; }
+  status() { return { ...this.progress, connected: !!this.client, accounts: this.accounts, savedCredential: this.savedCredential, credentialError: this.credentialError, authMode: this.authMode }; }
   step(name) { this.progress.steps.push(name); }
   async withDiskLock(fn) {
     const path = join(this.deployment.directory, 'setup.lock');
@@ -150,22 +163,33 @@ export class SetupService {
         await this.waitConnector(input);
         this.step('Dedicated Tunnel connected to this machine');
       }
-      const app = await client.result(`${base}/access/apps`, 'POST', { name: receipt.appName, type: 'self_hosted', domain: input.hostname, ...accessSessionSettings, app_launcher_visible: false, policies: [{ name: 'Workspace owner', decision: 'allow', precedence: 1, include: [{ email: { email: input.email } }] }] });
-      receipt.appId = app.id; receipt.aud = app.aud; receipt.teamDomain = snapshot.teamDomain; await persist();
-      if (!app.id || typeof app.aud !== 'string' || !app.aud) throw new SetupError('Cloudflare did not return the Access audience.');
-      const policies = await client.list(`${base}/access/apps/${app.id}/policies`);
-      if (policies.length !== 1 || policies[0].decision !== 'allow' || digest(policies[0].include) !== digest([{ email: { email: input.email } }]) || policies[0].exclude?.length || policies[0].require?.length) throw new SetupError('The Access policy does not match the selected single identity.');
-      receipt.policy = policies[0]; await persist();
-      this.step('Access application created');
-      await this.deployment.install(input, { teamDomain: snapshot.teamDomain, aud: app.aud }, receipt, persist);
+      let app = null;
+      if (input.authMode === 'cloudflare-access') {
+        app = await client.result(`${base}/access/apps`, 'POST', { name: receipt.appName, type: 'self_hosted', domain: input.hostname, ...accessSessionSettings, app_launcher_visible: false, policies: [{ name: 'Workspace owner', decision: 'allow', precedence: 1, include: [{ email: { email: input.email } }] }] });
+        receipt.appId = app.id; receipt.aud = app.aud; receipt.teamDomain = snapshot.teamDomain; await persist();
+        if (!app.id || typeof app.aud !== 'string' || !app.aud) throw new SetupError('Cloudflare did not return the Access audience.');
+        const policies = await client.list(`${base}/access/apps/${app.id}/policies`);
+        if (policies.length !== 1 || policies[0].decision !== 'allow' || digest(policies[0].include) !== digest([{ email: { email: input.email } }]) || policies[0].exclude?.length || policies[0].require?.length) throw new SetupError('The Access policy does not match the selected single identity.');
+        receipt.policy = policies[0]; await persist();
+        this.step('Access application created');
+      }
+      if (input.authMode === 'password') {
+        receipt.passwordStore = join(this.deployment.directory, 'remote-password.json');
+        receipt.passwordOwner = randomUUID();
+        await this.deployment.install(input, { mode: 'webui-password', sessionDays: input.sessionDays, passwordStore: receipt.passwordStore, credential: plan.credential }, receipt, persist);
+      } else {
+        await this.deployment.install(input, { mode: 'cloudflare-access', teamDomain: snapshot.teamDomain, aud: app.aud }, receipt, persist);
+      }
       this.step('Protected native service is ready');
       if (receipt.createdTunnel) await this.waitConnector(input);
       else { const identity = connectorSummary(await client.result(`${base}/cfd_tunnel/${input.tunnelId}/connections`), await this.connectorIds()); if (identity.multipleLocations || (!identity.local && !input.confirmLocal)) throw new SetupError('Tunnel connector identity changed. No route was published.', 409); }
       const latest = await client.result(`${base}/cfd_tunnel/${input.tunnelId}/configurations`);
       if (digest(latest.config) !== digest(snapshot.config)) throw new SetupError('The Tunnel changed during setup. No route was added.', 409);
-      const apps = await client.list(`${base}/access/apps`);
-      if (apps.some(candidate => candidate.id !== receipt.appId && (matchesHost(candidate.domain, input.hostname) || (candidate.destinations || []).some(item => matchesHost(item.uri, input.hostname))))) throw new SetupError('Another Access application was added during setup. No route was published.', 409);
-      receipt.route = { hostname: input.hostname, service: `http://127.0.0.1:${input.port}`, originRequest: { httpHostHeader: input.hostname, access: { required: true, teamName: snapshot.teamDomain.split('.')[0], audTag: [app.aud] } } };
+      if (input.authMode === 'cloudflare-access') {
+        const apps = await client.list(`${base}/access/apps`);
+        if (apps.some(candidate => candidate.id !== receipt.appId && (matchesHost(candidate.domain, input.hostname) || (candidate.destinations || []).some(item => matchesHost(item.uri, input.hostname))))) throw new SetupError('Another Access application was added during setup. No route was published.', 409);
+      }
+      receipt.route = { hostname: input.hostname, service: `http://127.0.0.1:${input.port}`, originRequest: { httpHostHeader: input.hostname, ...(input.authMode === 'cloudflare-access' ? { access: { required: true, teamName: snapshot.teamDomain.split('.')[0], audTag: [app.aud] } } : {}) } };
       receipt.routeIntent = true; await persist();
       const config = structuredClone(latest.config); config.ingress.unshift(receipt.route);
       await client.result(`${base}/cfd_tunnel/${input.tunnelId}/configurations`, 'PUT', { config });
@@ -178,7 +202,7 @@ export class SetupService {
       receipt.dnsId = dns.id; await persist(); this.step('DNS record created');
       receipt.phase = 'complete'; await persist();
       this.progress.phase = 'complete'; this.progress.hostname = input.hostname;
-      this.progress.verification = await this.publicCheck(input.hostname, snapshot.teamDomain);
+      this.progress.verification = input.authMode === 'password' ? await this.publicPasswordCheck(input.hostname) : await this.publicCheck(input.hostname, snapshot.teamDomain);
     } catch (error) {
       try { await this.cleanup(receipt); receipt.phase = 'removed'; await persist(); this.step('Changes from this attempt were removed'); }
       catch { receipt.phase = 'cleanup-required'; await persist(); this.step('Some changes need cleanup. Use Remove managed deployment after reconnecting.'); }
@@ -194,6 +218,8 @@ export class SetupService {
   async previewConfiguration(raw) {
     // Preserve the previous email-only request shape for existing local clients.
     if (raw && Object.keys(raw).length === 1 && Object.hasOwn(raw, 'email')) return this.previewIdentity(raw);
+    const receipt = await this.receipt();
+    if (receipt?.input?.authMode === 'password') throw new SetupError('Password deployment settings cannot be edited yet. Change the password locally or remove and configure the deployment again.', 409);
     return previewConfiguration(this, raw);
   }
   async previewIdentity(raw) {
@@ -236,6 +262,19 @@ export class SetupService {
       catch { receipt.phase = 'change-recovery-required'; await persist(); }
       throw error;
     }
+  }
+  async resetPassword(password) {
+    this.lock();
+    if (typeof password !== 'string' || password.length < 12 || password.length > 256) throw new SetupError('The WebUI password must be between 12 and 256 characters.');
+    this.busy = true;
+    try {
+      return await this.withDiskLock(async () => {
+        const receipt = await this.receipt();
+        if (!receipt || receipt.phase !== 'complete' || receipt.input.authMode !== 'password') throw new SetupError('No completed WebUI password deployment was found.', 409);
+        await this.deployment.resetPassword(receipt, password);
+        return { reset: true };
+      });
+    } finally { this.busy = false; }
   }
   policyPayload(policy) {
     const keys = ['name','decision','include','exclude','require','precedence','session_duration','approval_groups','approval_required','isolation_required','purpose_justification_prompt','purpose_justification_required'];
@@ -282,8 +321,22 @@ export class SetupService {
       return protectedLogin ? 'login-required' : 'pending';
     } catch { return 'pending'; }
   }
+  async publicPasswordCheck(hostname) {
+    try {
+      const response = await this.publicProbe(`https://${hostname}/api/auth/status`, { redirect: 'manual', signal: AbortSignal.timeout(8000), headers: { 'cache-control': 'no-cache' } });
+      const status = await response.json();
+      return response.status === 200 && status.mode === 'webui-password' && status.passwordRequired ? 'password-required' : 'pending';
+    } catch { return 'pending'; }
+  }
   async cleanup(receipt) {
     const client = this.requireClient(), { input } = receipt, base = `/accounts/${input.accountId}`;
+    if (input.authMode === 'password' && receipt.passwordStore) {
+      if (receipt.passwordStore !== join(this.deployment.directory, 'remote-password.json') || !receipt.passwordOwner) throw new SetupError('The WebUI password store receipt is invalid. Cleanup stopped.', 409);
+      try {
+        const record = await readPrivate(receipt.passwordStore);
+        if (record && record.owner !== receipt.passwordOwner) throw new SetupError('The WebUI password store changed. Cleanup stopped to preserve it.', 409);
+      } catch (error) { if (error instanceof SetupError) throw error; if (error.code !== 'ENOENT') throw error; }
+    }
     if (receipt.routeIntent) {
       const current = await client.result(`${base}/cfd_tunnel/${input.tunnelId}/configurations`);
       const matches = current.config.ingress.filter(rule => rule.hostname === input.hostname);
@@ -298,18 +351,27 @@ export class SetupService {
         await client.result(`/zones/${input.zoneId}/dns_records/${record.id}`, 'DELETE');
       }
     }
-    if (receipt.appId) {
+    if (input.authMode !== 'password' && receipt.appId) {
       // Look up first so cleanup is retryable after a partial removal.
       const apps = await client.list(`${base}/access/apps`);
       const app = apps.find(app => app.id === receipt.appId);
       if (app && (app.name !== receipt.appName || app.domain !== input.hostname || app.aud !== receipt.aud)) throw new SetupError('The Access app was edited. Cleanup stopped to preserve the change.', 409);
       if (app && receipt.policy) { const policies = await client.list(`${base}/access/apps/${app.id}/policies`); if (policies.length !== 1 || digest(policies[0]) !== digest(receipt.policy)) throw new SetupError('The Access policy was edited. Cleanup stopped to preserve the change.', 409); }
       if (app) await client.result(`${base}/access/apps/${app.id}`, 'DELETE');
-    } else {
+    } else if (input.authMode !== 'password') {
       const apps = await client.list(`${base}/access/apps`);
       for (const app of apps.filter(app => app.name === receipt.appName && app.domain === input.hostname)) await client.result(`${base}/access/apps/${app.id}`, 'DELETE');
     }
     await this.deployment.rollback(receipt);
+    if (input.authMode === 'password' && receipt.passwordStore) {
+      try {
+        const record = await readPrivate(receipt.passwordStore);
+        if (record) {
+          if (record.owner !== receipt.passwordOwner) throw new SetupError('The WebUI password store changed. Cleanup stopped to preserve it.', 409);
+          await rm(receipt.passwordStore, { force: true });
+        }
+      } catch (error) { if (error instanceof SetupError || error.code !== 'ENOENT') throw error; }
+    }
     if (receipt.createdTunnel) {
       const tunnels = await client.list(`${base}/cfd_tunnel?is_deleted=false`);
       const owned = tunnels.find(tunnel => tunnel.id === (receipt.createdTunnelId || input.tunnelId) || tunnel.name === receipt.createdTunnelName);
@@ -344,16 +406,19 @@ export class SetupService {
     if (!receipt || receipt.phase === 'removed') return { installed: false, checks: [] };
     const checks = [], client = this.requireClient();
     const check = async (label, fn) => { try { await fn(); checks.push({ label, ok: true }); } catch { checks.push({ label, ok: false }); } };
-    await check('Native service requires Access', () => this.deployment.ready(receipt.input, receipt));
+    const passwordMode = receipt.input.authMode === 'password';
+    await check(passwordMode ? 'Native service requires WebUI password' : 'Native service requires Access', () => this.deployment.ready(receipt.input, receipt));
     await check('Cloudflare resources match this deployment', async () => {
       const state = await this.snapshot({ ...receipt.input, tunnelMode: undefined, confirmLocal: true });
-      if (!state.apps.some(app => app.id === receipt.appId && app.aud === receipt.aud) || !state.dns.some(record => record.id === receipt.dnsId && record.proxied && record.content === `${receipt.input.tunnelId}.cfargotunnel.com`) || !state.config.ingress.some(rule => digest(rule) === digest(receipt.route))) throw new Error();
-      const app = await client.result(`/accounts/${receipt.input.accountId}/access/apps/${receipt.appId}`);
-      const policies = await client.list(`/accounts/${receipt.input.accountId}/access/apps/${receipt.appId}/policies`);
-      if (app.domain !== receipt.input.hostname || policies.length !== 1 || policies[0].decision !== 'allow' || JSON.stringify(policies[0].include) !== JSON.stringify([{ email: { email: receipt.input.email } }])) throw new Error();
+      if (!passwordMode && !state.apps.some(app => app.id === receipt.appId && app.aud === receipt.aud) || !state.dns.some(record => record.id === receipt.dnsId && record.proxied && record.content === `${receipt.input.tunnelId}.cfargotunnel.com`) || !state.config.ingress.some(rule => digest(rule) === digest(receipt.route))) throw new Error();
+      if (!passwordMode) {
+        const app = await client.result(`/accounts/${receipt.input.accountId}/access/apps/${receipt.appId}`);
+        const policies = await client.list(`/accounts/${receipt.input.accountId}/access/apps/${receipt.appId}/policies`);
+        if (app.domain !== receipt.input.hostname || policies.length !== 1 || policies[0].decision !== 'allow' || JSON.stringify(policies[0].include) !== JSON.stringify([{ email: { email: receipt.input.email } }])) throw new Error();
+      }
     });
-    const verification = await this.publicCheck(receipt.input.hostname, receipt.teamDomain);
-    checks.push({ label: 'Public address redirects to Access login', ok: verification === 'login-required' });
+    const verification = passwordMode ? await this.publicPasswordCheck(receipt.input.hostname) : await this.publicCheck(receipt.input.hostname, receipt.teamDomain);
+    checks.push({ label: 'Public address requires login', ok: passwordMode ? verification === 'password-required' : verification === 'login-required' });
     return { installed: true, hostname: receipt.input.hostname, phase: receipt.phase, checks };
   }
 }
