@@ -97,7 +97,7 @@ export function createHttpHandler(context: any) {
   }
   const appRoute = req.method === "GET" && (url.pathname === "/" || /^\/settings(?:\/[^/]+)?\/?$/.test(url.pathname));
   const loginAssets = new Set(["/", "/index.html", "/style.css", "/workspace.css", "/remote-access.css", "/favicon.svg", "/auth-bootstrap.js", "/access-session.js", "/i18n.js", "/codex-brand.js", "/codex-icons.js"]);
-  const auth = accessAuth ? await accessAuth(req) : { ok: localAuth!.authorized(req), principal: null, code: 'AUTH_REQUIRED', status: 401 };
+  const auth = accessAuth ? await accessAuth(req) : { ok: localAuth!.authorized(req), principal: localAuth!.remoteSession(req), code: 'AUTH_REQUIRED', status: 401 };
   if (accessAuth && url.pathname.startsWith('/api/auth/')) {
     if (url.pathname !== '/api/auth/status') { res.writeHead(404); res.end(); return; }
     res.writeHead(auth.ok ? 200 : auth.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
@@ -106,6 +106,9 @@ export function createHttpHandler(context: any) {
   if (localAuth && await localAuth.handle(req, res, url)) return;
   if (!auth.ok) {
     if (accessAuth) { authError(res, auth); return; }
+    if (localAuth?.fixedPassword && !localAuth.originAllowed(req)) {
+      authError(res, { status: 403, code: 'AUTH_FORBIDDEN' }); return;
+    }
     if (appRoute || loginAssets.has(url.pathname)) {
       const file = resolvePublicAsset(appRoute ? "/" : url.pathname, publicDir);
       if (file) {
@@ -113,7 +116,8 @@ export function createHttpHandler(context: any) {
         return;
       }
     }
-    unauthorizedResponse(res);
+    if (authConfig.mode === 'webui-password') authError(res, auth);
+    else unauthorizedResponse(res);
     return;
   }
   if (url.pathname === '/api/remote-access/status') {
