@@ -90,13 +90,13 @@ Desktop packages are unsigned. Review the checksum and source, and use your syst
 
 ### Portable CLI packages
 
-The following examples use the **0.2.1-beta.1** portable packages. Use the filename and version matching your download. To stop the gateway, press Ctrl+C or close its terminal.
+The following examples use the **0.2.2** portable packages. Use the filename and version matching your download. To stop the gateway, press Ctrl+C or close its terminal.
 ```sh
-archive=codex-remote-web-0.2.1-beta.1-linux-x64.tar.gz
-# For arm64 use codex-remote-web-0.2.1-beta.1-linux-arm64.tar.gz
+archive=codex-remote-web-0.2.2-linux-x64.tar.gz
+# For arm64 use codex-remote-web-0.2.2-linux-arm64.tar.gz
 sha256sum -c "$archive.sha256"
 tar -xzf "$archive"
-cd codex-remote-web-0.2.1-beta.1
+cd codex-remote-web-0.2.2
 CODEX_WEBUI_CWD=/path/to/your/project ./codex-remote-web
 ```
 
@@ -104,7 +104,7 @@ On macOS, extract the `macos-arm64` archive and run the same command. On Windows
 
 ```powershell
 # Compare with the hash in the adjacent .sha256 file before extracting.
-Get-FileHash .\codex-remote-web-0.2.1-beta.1-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\codex-remote-web-0.2.2-windows-x64.zip -Algorithm SHA256
 $env:CODEX_WEBUI_CWD = 'C:\path\to\your\project'
 .\codex-remote-web.exe
 ```
@@ -187,7 +187,7 @@ The detailed guides below are currently in Chinese.
 - [Configuration](docs/CONFIGURATION.md) / [Cloudflare deployment](docs/deployment/CLOUDFLARE.md)
 - [Development and testing](DEVELOPMENT.md) / [Contributing](CONTRIBUTING.md)
 - [Architecture](docs/ARCHITECTURE.md) / [Roadmap](docs/ROADMAP.md)
-- [Release process](docs/RELEASING.md) / [Candidate verification](docs/releases/0.2.1-beta.1.md#validation) / [Changelog](CHANGELOG.md)
+- [Release process](docs/RELEASING.md) / [0.2.2 release notes](docs/releases/0.2.2.md) / [Candidate acceptance](docs/releases/0.2.2-acceptance.md) / [Changelog](CHANGELOG.md)
 - [Contributing](CONTRIBUTING.md) / [Git workflow](docs/GIT_WORKFLOW.md) / [Agent rules](AGENTS.md)
 - [Security](SECURITY.md)
 

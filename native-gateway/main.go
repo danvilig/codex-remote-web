@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-var version = "0.2.1-beta.1"
+var version = "0.2.2"
 
 func socketPath() string {
 	if socket := os.Getenv("CODEX_WEBUI_APP_SERVER_SOCKET"); socket != "" {

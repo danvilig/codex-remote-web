@@ -90,13 +90,13 @@ macOS 将 DMG 中的 **Codex Remote Web.app** 拖入 Applications 后打开。Wi
 
 ### CLI 便携包
 
-以下示例使用 **0.2.1-beta.1** 便携包，请按实际下载选择对应的包名与版本。按 Ctrl+C 或关闭终端即可停止网关。
+以下示例使用 **0.2.2** 便携包，请按实际下载选择对应的包名与版本。按 Ctrl+C 或关闭终端即可停止网关。
 ```sh
-archive=codex-remote-web-0.2.1-beta.1-linux-x64.tar.gz
-# arm64 改为 codex-remote-web-0.2.1-beta.1-linux-arm64.tar.gz
+archive=codex-remote-web-0.2.2-linux-x64.tar.gz
+# arm64 改为 codex-remote-web-0.2.2-linux-arm64.tar.gz
 sha256sum -c "$archive.sha256"
 tar -xzf "$archive"
-cd codex-remote-web-0.2.1-beta.1
+cd codex-remote-web-0.2.2
 CODEX_WEBUI_CWD=/path/to/your/project ./codex-remote-web
 ```
 
@@ -106,7 +106,7 @@ macOS 解压 `macos-arm64` 后使用同样的启动方式。Windows 解压 zip�
 
 ```powershell
 # 解压前将输出与同名 .sha256 内容核对。
-Get-FileHash .\codex-remote-web-0.2.1-beta.1-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\codex-remote-web-0.2.2-windows-x64.zip -Algorithm SHA256
 $env:CODEX_WEBUI_CWD = 'C:\path\to\your\project'
 .\codex-remote-web.exe
 ```
@@ -185,7 +185,7 @@ WebUI 不代为启动共享 daemon。请通过 Codex Desktop/CLI 启动兼容的
 - [配置参考](docs/CONFIGURATION.md) / [Cloudflare 部署](docs/deployment/CLOUDFLARE.md)
 - [开发与测试](DEVELOPMENT.md) / [贡献指南](CONTRIBUTING.md)
 - [架构](docs/ARCHITECTURE.md) / [路线图](docs/ROADMAP.md)
-- [发布流程](docs/RELEASING.md) / [候选验证记录](docs/releases/0.2.1-beta.1.md#validation) / [变更记录](CHANGELOG.md)
+- [发布流程](docs/RELEASING.md) / [0.2.2 发布说明](docs/releases/0.2.2.md) / [候选验收](docs/releases/0.2.2-acceptance.md) / [变更记录](CHANGELOG.md)
 - [贡献规范](CONTRIBUTING.md) / [Git 开发流程](docs/GIT_WORKFLOW.md) / [AI agent 规则](AGENTS.md)
 - [安全说明](SECURITY.md)
 

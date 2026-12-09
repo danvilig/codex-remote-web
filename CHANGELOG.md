@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.2.2
 
+- Choose fixed-domain WebUI password login without creating a Cloudflare Zero Trust organization, or retain Cloudflare Access email verification.
+- Show and copy the Cloudflare API Token scopes required by the selected login method. Password mode omits Access permissions and API calls.
+- Secure WebUI password sessions with pinned-host checks, private scrypt credentials, selectable 7-day or 30-day duration, and local password reset that revokes existing sessions.
 - Update DOMPurify to 3.5.0 and ws to 8.23.1 to address current security advisories; keep packaged dependency notices and archive version checks in sync.
 
 ## 0.2.1-beta.1
