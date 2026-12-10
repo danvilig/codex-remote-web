@@ -6,10 +6,10 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { verifyCandidate } from '../../scripts/verify-platform-candidate.mjs';
 
-async function candidate(t, failedPhase = '') {
+async function candidate(t, failedPhase = '', tag = 'v0.2.0-beta.2') {
   const dir = await mkdtemp(join(tmpdir(), 'crw-release-check-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const tag = 'v0.2.0-beta.2', sha = 'a'.repeat(40), dmg = 'codex-remote-web-0.2.0-beta.2-macos-arm64.dmg';
+  const sha = 'a'.repeat(40), dmg = `codex-remote-web-${tag.slice(1)}-macos-arm64.dmg`;
   const mac27 = 'validation-macos-27-arm64';
   const hash = createHash('sha256').update('archive fixture').digest('hex');
   const write = async (file, contents) => {
@@ -25,7 +25,7 @@ async function candidate(t, failedPhase = '') {
   };
   for (const [platform, suffixes] of Object.entries(archives)) {
     for (const suffix of suffixes) {
-      const name = `codex-remote-web-0.2.0-beta.2-${suffix}`;
+      const name = `codex-remote-web-${tag.slice(1)}-${suffix}`;
       const path = `release-${platform}/${name}`;
       await write(path, 'archive fixture');
       await write(`${path}.sha256`, `${hash}  ${name}\n`);
@@ -77,6 +77,14 @@ test('verifies the exact candidate and emits only the 21 verified release assets
   assert.equal((await readFile(join(dir, 'SHA256SUMS'), 'utf8')).trim().split('\n').length, 10);
   await write(`release-darwin-arm64/release/${dmg}`, 'different DMG');
   await assert.rejects(verify(), /Checksum mismatch/);
+});
+
+test('accepts a stable release tag and verifies the same exact candidate assets', async t => {
+  const { dir, verify } = await candidate(t, '', 'v0.2.2');
+  await verify();
+  const assets = (await readFile(join(dir, 'assets.txt'), 'utf8')).trim().split('\n');
+  assert.equal(new Set(assets).size, 21);
+  assert.match(await readFile(join(dir, 'acceptance.md'), 'utf8'), /macOS 27\.0\.1 \(26A434\) passed/);
 });
 
 test('accepts a visible-only failure only with exact physical acceptance evidence', async t => {
