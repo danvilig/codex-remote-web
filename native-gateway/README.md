@@ -2,7 +2,7 @@
 
 The desktop installers, portable archives, Linux deployment archives, and Docker runtime ship the Go gateway. The installed gateway requires neither Bun nor Node. Running Codex sessions still requires the Codex CLI; Git supports workspace and review operations, and `cloudflared` is needed for remote access.
 
-The Go gateway serves the existing browser UI. The desktop app manages background startup, fixed-domain Cloudflare Access, temporary access and cleanup. On Linux, the standalone setup wizard can manage a user systemd installation. On macOS and Windows, use the desktop app for fixed-domain setup.
+The Go gateway serves the existing browser UI. The desktop app manages background startup, fixed-domain WebUI-password or Cloudflare Access login, temporary access and cleanup. On Linux, the standalone setup wizard can manage a user systemd installation with either fixed-domain login method. On macOS and Windows, use the desktop app for fixed-domain setup.
 
 Use the Go version pinned in `go.mod` to run the module tests or build a stripped binary:
 

@@ -1,6 +1,8 @@
 import { join } from 'node:path';
 import { mkdir, readFile } from 'node:fs/promises';
-export const INPUT = { accountId: 'account123', zoneId: 'zone12345', tunnelId: 'tunnel-12345', hostname: 'codex.example.com', email: 'owner@example.com', port: 8900 };
+import { createStoredPassword } from '../../src/server/auth/local.js';
+import { saveStoredPassword, replaceStoredPassword } from '../../src/server/auth/password-store.ts';
+export const INPUT = { authMode: 'cloudflare-access', accountId: 'account123', zoneId: 'zone12345', tunnelId: 'tunnel-12345', hostname: 'codex.example.com', email: 'owner@example.com', port: 8900 };
 export const TOKEN = 'fixture-management-token-secret';
 export function setupFixture(directory) {
   const state = { accounts: [{ id: INPUT.accountId, name: 'Personal account' }], zones: [{ id: INPUT.zoneId, name: 'example.com', account: { id: INPUT.accountId } }], tunnels: [{ id: INPUT.tunnelId, name: 'Existing Tunnel', status: 'healthy', remote_config: true }], extraConfigs: {}, connectorInstalled: false, org: { auth_domain: 'fixture.cloudflareaccess.com' }, config: { ingress: [{ hostname: 'other.example.com', service: 'http://localhost:8080', originRequest: { connectTimeout: 20 } }, { service: 'http_status:404' }], originRequest: { connectTimeout: 30 }, 'warp-routing': { enabled: true } }, apps: [], dns: [], calls: [], serial: 0, fail: null, installed: false, installError: false, beforeDns: null };
@@ -44,7 +46,17 @@ export function setupFixture(directory) {
   const deployment = {
     directory, receiptPath: join(directory, 'setup-state.json'),
     async preflight() { await mkdir(directory, { recursive: true }); },
-    async install(input, access, receipt, persist) { if (state.installError) throw new Error('Fixture service failure'); receipt.local = { fixture: true }; await persist(); state.installed = true; },
+    async install(input, access, receipt, persist) {
+      if (state.installError) throw new Error('Fixture service failure');
+      receipt.local = { fixture: true };
+      await persist();
+      if (access.mode === 'webui-password') saveStoredPassword(receipt.passwordStore, { ...access.credential, owner: receipt.passwordOwner });
+      state.activeInput = copy(input);
+      state.installed = true;
+    },
+    async resetPassword(receipt, password) {
+      replaceStoredPassword(receipt.passwordStore, { ...createStoredPassword(password), owner: receipt.passwordOwner });
+    },
     async assertOwned() {},
     async availablePort() {},
     async reconfigure(previous,next,persist) { next.local=copy(previous.local); await persist(); if(state.installError)throw new Error('Fixture update failure'); state.activeInput=copy(next.input); },
@@ -58,6 +70,8 @@ export function setupFixture(directory) {
     async removeConnector() { state.connectorInstalled = false; },
   };
   const clientFactory = token => { if (token !== TOKEN) throw new Error('Invalid fixture token'); return client; };
-  const publicProbe = async () => new Response('', { status: 302, headers: { location: 'https://fixture.cloudflareaccess.com/cdn-cgi/access/login/codex.example.com' } });
+  const publicProbe = async () => state.activeInput?.authMode === 'password'
+    ? Response.json({ mode: 'webui-password', passwordRequired: true, authenticated: false })
+    : new Response('', { status: 302, headers: { location: 'https://fixture.cloudflareaccess.com/cdn-cgi/access/login/codex.example.com' } });
   return { state, client, deployment, clientFactory, publicProbe, connectorIds: async () => ['local-connector'], receipt: async () => JSON.parse(await readFile(deployment.receiptPath, 'utf8')) };
 }

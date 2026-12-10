@@ -1,12 +1,15 @@
 # Codex Remote Web
 
-**English** | [简体中文](README-zh.md)
-
 **Bring your local Codex workspace online. Keep building from your computer, tablet, or phone.**
 
-A self-hosted browser workspace using **Cloudflare Tunnel + Access**. Set up remote access through the web UI, then continue conversations, follow tool activity, handle approvals, and edit project files from another device.
+[![Latest release including prereleases](https://img.shields.io/github/v/release/danvilig/codex-remote-web?include_prereleases&label=release)](https://github.com/danvilig/codex-remote-web/releases)
+[![Verify on main](https://github.com/danvilig/codex-remote-web/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/danvilig/codex-remote-web/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
+[![MIT license](https://img.shields.io/github/license/danvilig/codex-remote-web)](LICENSE)
+[![Platforms: macOS, Windows, Linux](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-475569)](docs/deployment/PLATFORMS.md)
 
-> **0.2.1 Beta.1 candidate:** This branch prepares **0.2.1-beta.1** with faster conversation loading and desktop/mobile workspace improvements. See the [0.2.1 Beta.1 release notes](docs/releases/0.2.1-beta.1.md).
+[Downloads](https://github.com/danvilig/codex-remote-web/releases) · [Quick start](#quick-start) · [Report an issue](https://github.com/danvilig/codex-remote-web/issues/new/choose) · [简体中文](README-zh.md)
+
+A self-hosted browser workspace using **Cloudflare Tunnel**. Choose a WebUI password or Cloudflare Access for remote sign-in, then continue conversations, follow tool activity, handle approvals, and edit project files from another device. WebUI password sign-in does not require a Cloudflare Zero Trust organization. Cloudflare Access email verification does.
 
 ## Highlights
 
@@ -87,13 +90,13 @@ Desktop packages are unsigned. Review the checksum and source, and use your syst
 
 ### Portable CLI packages
 
-The following examples target **0.2.1-beta.1** portable packages. Use the package name and version matching your download; candidate builds are available as CI artifacts until the release is published. They run in a terminal; close it or press Ctrl+C to stop the gateway.
+The following examples use the **0.2.2** portable packages. Use the filename and version matching your download. To stop the gateway, press Ctrl+C or close its terminal.
 ```sh
-archive=codex-remote-web-0.2.1-beta.1-linux-x64.tar.gz
-# For arm64 use codex-remote-web-0.2.1-beta.1-linux-arm64.tar.gz
+archive=codex-remote-web-0.2.2-linux-x64.tar.gz
+# For arm64 use codex-remote-web-0.2.2-linux-arm64.tar.gz
 sha256sum -c "$archive.sha256"
 tar -xzf "$archive"
-cd codex-remote-web-0.2.1-beta.1
+cd codex-remote-web-0.2.2
 CODEX_WEBUI_CWD=/path/to/your/project ./codex-remote-web
 ```
 
@@ -101,7 +104,7 @@ On macOS, extract the `macos-arm64` archive and run the same command. On Windows
 
 ```powershell
 # Compare with the hash in the adjacent .sha256 file before extracting.
-Get-FileHash .\codex-remote-web-0.2.1-beta.1-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\codex-remote-web-0.2.2-windows-x64.zip -Algorithm SHA256
 $env:CODEX_WEBUI_CWD = 'C:\path\to\your\project'
 .\codex-remote-web.exe
 ```
@@ -132,12 +135,12 @@ For a desktop-managed gateway, open **Remote access** in the desktop app; its br
 | | Fixed domain | Temporary access without a domain |
 | --- | --- | --- |
 | Address | Your own domain or subdomain | An automatically assigned temporary HTTPS address |
-| Login protection | Cloudflare Access, restricted to one email address | Email verification code, restricted to one email address |
-| Requirements | Cloudflare account, a domain hosted on Cloudflare, API Token and cloudflared; managed by the desktop app or Linux user-level systemd | cloudflared with `--allowed-mail` support |
-| Setup | Start setup → Choose Tunnel and domain → Preview → Apply | Temporary access → Enter email → Start |
+| Login protection | WebUI password or Cloudflare Access email verification | Email verification code, restricted to one email address |
+| Requirements | Cloudflare account, a domain hosted on Cloudflare, an API Token scoped for the selected login mode, and cloudflared; managed by the desktop app or Linux user-level systemd | cloudflared with `--allowed-mail` support |
+| Setup | Start setup → Choose login method → Choose Tunnel and domain → Preview → Apply | Temporary access → Enter email → Start |
 | Lifecycle | Desktop-managed background gateway/connector or a Linux user service | Runs with the gateway and connector; generate a new address after stopping |
 
-The fixed-domain wizard can identify local connectors, reuse or create a Tunnel, accept a subdomain or `@` for the root domain, and later change the domain, Tunnel, or allowed email. By default, it uses a separate protected gateway at `127.0.0.1:8900`, keeping the local workspace available. The desktop app manages this gateway and its connector on macOS/Windows/Linux; headless automatic service deployment uses Linux user-level systemd.
+Choose WebUI password to deploy a fixed domain without creating a Cloudflare Zero Trust organization. The password is entered in the local setup UI and stored by the service as a scrypt hash. Browser sessions last 7 or 30 days, and you can change the password from local management to revoke existing sessions. Cloudflare Access email verification remains available for accounts with a configured Zero Trust organization and login method. The fixed-domain wizard can identify local connectors, reuse or create a Tunnel, accept a subdomain or `@` for the root domain, and later change the domain, Tunnel, or allowed email. By default, it uses a separate protected gateway at `127.0.0.1:8900`, keeping the local workspace available. The desktop app manages this gateway and its connector on macOS/Windows/Linux; headless automatic service deployment uses Linux user-level systemd.
 
 New fixed-domain Access applications use a **30-day (`720h`) application session** with an HttpOnly, SameSite=Lax cookie. Existing applications are not changed by upgrading WebUI. Administrators must adjust their cloud-side settings separately if desired; shorter policy/global/client sessions, revocation, logout or cookie clearing can require an earlier sign-in. This does not change temporary-address email-code authentication. See [Access session migration](docs/deployment/CLOUDFLARE.md).
 
@@ -184,7 +187,7 @@ The detailed guides below are currently in Chinese.
 - [Configuration](docs/CONFIGURATION.md) / [Cloudflare deployment](docs/deployment/CLOUDFLARE.md)
 - [Development and testing](DEVELOPMENT.md) / [Contributing](CONTRIBUTING.md)
 - [Architecture](docs/ARCHITECTURE.md) / [Roadmap](docs/ROADMAP.md)
-- [Release process](docs/RELEASING.md) / [Candidate verification](docs/releases/0.2.1-beta.1.md#validation) / [Changelog](CHANGELOG.md)
+- [Release process](docs/RELEASING.md) / [0.2.2 release notes](docs/releases/0.2.2.md) / [Candidate acceptance](docs/releases/0.2.2-acceptance.md) / [Changelog](CHANGELOG.md)
 - [Contributing](CONTRIBUTING.md) / [Git workflow](docs/GIT_WORKFLOW.md) / [Agent rules](AGENTS.md)
 - [Security](SECURITY.md)
 

@@ -11,6 +11,8 @@ import (
 )
 
 type desktopRemoteInput struct {
+	AuthMode     string `json:"authMode,omitempty"`
+	SessionDays  int    `json:"sessionDays,omitempty"`
 	AccountID    string `json:"accountId"`
 	ZoneID       string `json:"zoneId"`
 	TunnelID     string `json:"tunnelId,omitempty"`
@@ -18,7 +20,7 @@ type desktopRemoteInput struct {
 	TunnelName   string `json:"tunnelName,omitempty"`
 	ConfirmLocal bool   `json:"confirmLocal,omitempty"`
 	Hostname     string `json:"hostname"`
-	Email        string `json:"email"`
+	Email        string `json:"email,omitempty"`
 	Port         int    `json:"port"`
 }
 
@@ -45,6 +47,8 @@ type desktopDeploymentReceipt struct {
 	IdentityChange      json.RawMessage          `json:"identityChange,omitempty"`
 	ConfigurationChange json.RawMessage          `json:"configurationChange,omitempty"`
 	Probe               string                   `json:"probe,omitempty"`
+	AuthStore           string                   `json:"authStore,omitempty"`
+	AuthStoreOwner      string                   `json:"authStoreOwner,omitempty"`
 	TeamDomain          string                   `json:"teamDomain,omitempty"`
 	AUD                 string                   `json:"aud,omitempty"`
 	AppID               string                   `json:"appId,omitempty"`
@@ -63,6 +67,21 @@ type desktopDeploymentReceipt struct {
 
 func (a *desktopAgent) readDeployment() (*desktopDeploymentReceipt, error) {
 	return readDesktopDeployment(a.directory)
+}
+
+func (a *desktopAgent) managedPasswordRecord(receipt *desktopDeploymentReceipt) (*passwordRecord, error) {
+	if receipt.AuthStore != filepath.Join(a.directory, "remote-password.json") || len(receipt.AuthStoreOwner) < 16 {
+		return nil, cloudConflict("The WebUI password store receipt is invalid.")
+	}
+	var record passwordRecord
+	found, err := readDesktopJSON(receipt.AuthStore, &record)
+	if err != nil || found && record.Owner != receipt.AuthStoreOwner {
+		return nil, cloudConflict("The WebUI password store changed. The operation stopped to preserve it.")
+	}
+	if !found {
+		return nil, nil
+	}
+	return &record, nil
 }
 
 func (a *desktopAgent) assertOwnedDeployment(receipt *desktopDeploymentReceipt, alternatives ...string) error {
@@ -117,16 +136,25 @@ func (a *desktopAgent) activateProtected(receipt *desktopDeploymentReceipt) erro
 	config.Port = receipt.Input.Port
 	spec := desktopGatewayLaunch(a.binary, a.home, config)
 	env := environmentMap(spec.env)
-	env["CODEX_WEBUI_AUTH_MODE"] = "cloudflare-access"
-	for _, key := range []string{"CODEX_WEBUI_PUBLIC_ORIGIN", "CODEX_WEBUI_CF_ACCESS_TEAM_DOMAIN", "CODEX_WEBUI_CF_ACCESS_AUD", "CODEX_WEBUI_CF_ACCESS_ALLOWED_EMAIL", "CODEX_WEBUI_SETUP_PROBE"} {
-		env[key] = saved[key]
-		if env[key] == "" {
+	expected := map[string]string{
+		"CODEX_WEBUI_AUTH_MODE":     "cloudflare-access",
+		"CODEX_WEBUI_PUBLIC_ORIGIN": "https://" + receipt.Input.Hostname,
+		"CODEX_WEBUI_SETUP_PROBE":   receipt.Probe,
+	}
+	if receipt.Input.AuthMode == "password" {
+		expected["CODEX_WEBUI_AUTH_MODE"] = "webui-password"
+		expected["CODEX_WEBUI_AUTH_STORE"] = receipt.AuthStore
+		expected["CODEX_WEBUI_AUTH_SESSION_DAYS"] = fmt.Sprint(receipt.Input.SessionDays)
+	} else {
+		expected["CODEX_WEBUI_CF_ACCESS_TEAM_DOMAIN"] = receipt.TeamDomain
+		expected["CODEX_WEBUI_CF_ACCESS_AUD"] = receipt.AUD
+		expected["CODEX_WEBUI_CF_ACCESS_ALLOWED_EMAIL"] = receipt.Input.Email
+	}
+	for key, value := range expected {
+		if value == "" || saved[key] != value {
 			return errors.New("Incomplete protected gateway configuration")
 		}
-	}
-	if env["CODEX_WEBUI_PUBLIC_ORIGIN"] != "https://"+receipt.Input.Hostname || env["CODEX_WEBUI_CF_ACCESS_ALLOWED_EMAIL"] != receipt.Input.Email ||
-		env["CODEX_WEBUI_CF_ACCESS_TEAM_DOMAIN"] != receipt.TeamDomain || env["CODEX_WEBUI_CF_ACCESS_AUD"] != receipt.AUD || env["CODEX_WEBUI_SETUP_PROBE"] != receipt.Probe {
-		return desktopFailure(409, "", "Protected gateway configuration does not match its deployment")
+		env[key] = value
 	}
 	spec.env = environmentList(env)
 	a.protected.stop()

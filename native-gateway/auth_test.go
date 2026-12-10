@@ -8,6 +8,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -76,6 +78,117 @@ func TestLocalPasswordSetupAndRestart(t *testing.T) {
 	// Node's scryptSync uses the same RFC 7914 parameters and raw base64url.
 	if key, err := passwordHash("example password", "synthetic-salt-00"); err != nil || key != "zpZXVsMb5jzgF3iwbNRpuOLiMes89VFtDFDiueSvsMI" {
 		t.Fatalf("scrypt compatibility %q %v", key, err)
+	}
+}
+
+func TestFixedDomainPasswordUsesPinnedOriginAndSecureCookie(t *testing.T) {
+	t.Setenv("CODEX_WEBUI_AUTH_MODE", "webui-password")
+	t.Setenv("CODEX_WEBUI_PUBLIC_ORIGIN", "https://workspace.fixture.example")
+	t.Setenv("CODEX_WEBUI_AUTH_SESSION_DAYS", "30")
+	store := filepath.Join(t.TempDir(), "password.json")
+	record, err := newPasswordRecord("correct-horse-battery-staple")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePasswordRecordExclusive(store, record); err != nil {
+		t.Fatal(err)
+	}
+	a, err := loadLocalAuth(store, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("POST", "http://workspace.fixture.example/api/auth/login", strings.NewReader(`{"password":"correct-horse-battery-staple"}`))
+	r.Host = "workspace.fixture.example"
+	r.Header.Set("Origin", "https://workspace.fixture.example")
+	w := httptest.NewRecorder()
+	a.http(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("login failed: %d %s", w.Code, w.Body.String())
+	}
+	cookies := w.Result().Cookies()
+	if len(cookies) != 1 || !cookies[0].Secure || !cookies[0].HttpOnly || cookies[0].MaxAge != int((30*24*time.Hour)/time.Second) {
+		t.Fatalf("unexpected session cookie: %#v", cookies)
+	}
+	request := httptest.NewRequest("GET", "http://workspace.fixture.example/api/health", nil)
+	request.Host = "workspace.fixture.example"
+	request.Header.Set("Origin", "https://workspace.fixture.example")
+	request.AddCookie(cookies[0])
+	if result := a.authenticate(request); !result.ok || result.origin != "https://workspace.fixture.example" {
+		t.Fatalf("valid remote session rejected: %#v", result)
+	}
+	request.Host = "attacker.fixture.example"
+	if result := a.authenticate(request); result.ok || result.status != http.StatusForbidden {
+		t.Fatalf("unexpected host accepted: %#v", result)
+	}
+	request.Host = "workspace.fixture.example"
+	request.Header.Set("Origin", "https://attacker.fixture.example")
+	if result := a.authenticate(request); result.ok || result.status != http.StatusForbidden {
+		t.Fatalf("unexpected origin accepted: %#v", result)
+	}
+	app := &gatewayApp{bridge: new(bridge), local: a, mux: http.NewServeMux()}
+	app.registerCore()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Host = a.host
+		app.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/ws"
+	for _, path := range []string{"/api/health", "/api/events"} {
+		probe, err := server.Client().Get(server.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		probe.Body.Close()
+		if probe.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated request to %s returned %d", path, probe.StatusCode)
+		}
+	}
+	if connection, response, err := websocket.DefaultDialer.Dial(wsURL, nil); err == nil {
+		connection.Close()
+		t.Fatal("WebSocket accepted without a password session")
+	} else if response == nil || response.StatusCode != 401 {
+		t.Fatalf("unexpected WebSocket response %v: %v", response, err)
+	}
+	// Use a short session to verify transport expiry without waiting for the configured lifetime.
+	parts := strings.Split(cookies[0].Value, ".")
+	parts[0] = fmt.Sprint(time.Now().Add(time.Second).UnixMilli())
+	parts[2] = signature(strings.Join(parts[:2], "."), a.secret())
+	cookie := passwordCookie + "=" + strings.Join(parts, ".")
+	ws, response, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Cookie": {cookie}, "Origin": {a.origin}})
+	if err != nil {
+		t.Fatal(err, response)
+	}
+	defer ws.Close()
+	_ = ws.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var status map[string]string
+	if err := ws.ReadJSON(&status); err != nil || status["type"] != "bridge/status" {
+		t.Fatal(err, status)
+	}
+	sseRequest, err := http.NewRequestWithContext(t.Context(), "GET", server.URL+"/api/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseRequest.Header.Set("Cookie", cookie)
+	sse, err := (&http.Client{Timeout: 3 * time.Second}).Do(sseRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sse.Body.Close()
+	body, err := io.ReadAll(sse.Body)
+	if err != nil || sse.StatusCode != 200 || !strings.Contains(string(body), "bridge/status") || !strings.Contains(string(body), "AUTH_EXPIRED") {
+		t.Fatalf("unexpected SSE session result: %d %s %v", sse.StatusCode, body, err)
+	}
+	if err := ws.ReadJSON(&status); err != nil || status["code"] != "AUTH_EXPIRED" {
+		t.Fatal(err, status)
+	}
+}
+
+func TestFixedDomainPasswordFailsClosedWhenCredentialStoreIsMissing(t *testing.T) {
+	t.Setenv("CODEX_WEBUI_AUTH_MODE", "webui-password")
+	t.Setenv("CODEX_WEBUI_PUBLIC_ORIGIN", "https://workspace.fixture.example")
+	t.Setenv("CODEX_WEBUI_AUTH_SESSION_DAYS", "7")
+	if _, err := loadLocalAuth(filepath.Join(t.TempDir(), "missing-password.json"), "inherited-secret", true); err == nil {
+		t.Fatal("missing remote credentials must prevent gateway startup")
 	}
 }
 

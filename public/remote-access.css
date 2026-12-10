@@ -37,6 +37,12 @@
 @media (max-width: 760px) { .setup-shell { grid-template-columns: minmax(0,1fr); margin: 0; border-radius: 0; border-inline: 0; }.setup-nav { display: none; }.setup-topbar { padding-inline: 18px; }.remote-access-wizard .remote-card { padding: 18px; }.remote-grid { grid-template-columns: minmax(0,1fr); gap: 0; }.remote-steps { gap: 6px; }.remote-steps li { font-size: 10px; }.remote-summary { grid-template-columns: minmax(0,1fr); gap: 5px; }.remote-summary dd { margin-bottom: 10px; } }
 
 .remote-permissions { margin: 18px 0 20px; border: 1px solid var(--app-border-default); border-radius: 12px; padding: 12px 14px; background: var(--app-fog); }
+.remote-card label.remote-option { flex-direction: row; align-items: flex-start; gap: 10px; margin-block: 14px; }
+.remote-card .remote-option input { flex: 0 0 16px; width: 16px; height: 16px; margin: 2px 0 0; padding: 0; accent-color: var(--app-link); }
+.remote-option small { display: block; margin-block-start: 4px; color: var(--app-text-muted); }
+.remote-access-wizard dialog:modal { box-sizing: border-box; width: min(420px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); margin: auto; overflow-y: auto; overscroll-behavior: contain; color: var(--app-text); border: 1px solid var(--app-border-default); }
+.remote-access-wizard dialog::backdrop { background: rgb(0 0 0 / 50%); overflow: hidden; overscroll-behavior: contain; }
+.remote-access-wizard dialog h1 { font-size: 18px; font-weight: 500; margin: 0; }
 .remote-permissions summary { cursor: pointer; color: var(--app-text); font-size: 13px; font-weight: 500; }
 .remote-permission-table { margin-top: 12px; overflow-x: auto; }
 .remote-permission-head, .remote-permission-row { min-width: 610px; display: grid; grid-template-columns: 1fr 2.6fr .7fr; gap: 10px; align-items: center; }

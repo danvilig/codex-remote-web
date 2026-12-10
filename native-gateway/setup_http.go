@@ -20,15 +20,16 @@ import (
 var setupAssets = map[string]string{"/setup": "public/setup.html", "/setup.bundle.js": "public/setup.bundle.js", "/setup-assets/style.css": "public/style.css", "/setup-assets/workspace.css": "public/workspace.css", "/setup-assets/remote-access.css": "public/remote-access.css", "/setup-assets/favicon.svg": "public/favicon.svg"}
 
 type setupHTTP struct {
-	mu                     sync.Mutex
-	root                   *os.Root
-	access                 *accessAuthenticator
-	quick                  *quickTunnel
-	desktop                bool
-	standalone             bool
-	managed                *desktopAgent
-	key, id, csrf          string
-	keyUntil, sessionUntil time.Time
+	mu                       sync.Mutex
+	root                     *os.Root
+	access                   *accessAuthenticator
+	remoteMode, publicOrigin string
+	quick                    *quickTunnel
+	desktop                  bool
+	standalone               bool
+	managed                  *desktopAgent
+	key, id, csrf            string
+	keyUntil, sessionUntil   time.Time
 }
 
 func localSetupAllowed(r *http.Request, mutation bool) bool {
@@ -92,11 +93,15 @@ func (s *setupHTTP) handle(w http.ResponseWriter, r *http.Request) bool {
 	}
 	if path == "/api/setup/ready" {
 		secret := os.Getenv("CODEX_WEBUI_SETUP_PROBE")
-		if r.Method != "GET" || s.access == nil || secret == "" || !equalSecret(r.Header.Get("X-Setup-Probe"), secret) {
+		if r.Method != "GET" || (s.access == nil && s.remoteMode != "webui-password") || secret == "" || !equalSecret(r.Header.Get("X-Setup-Probe"), secret) {
 			setupError(w, 403, "Setup readiness is not authorized.")
 			return true
 		}
-		jsonReply(w, 200, map[string]string{"mode": "cloudflare-access", "publicOrigin": s.access.origin, "audience": s.access.audience, "allowedEmail": s.access.email})
+		mode, origin, audience, email := s.remoteMode, s.publicOrigin, "", ""
+		if s.access != nil {
+			mode, origin, audience, email = "cloudflare-access", s.access.origin, s.access.audience, s.access.email
+		}
+		jsonReply(w, 200, map[string]string{"mode": mode, "publicOrigin": origin, "audience": audience, "allowedEmail": email})
 		return true
 	}
 	if s.desktop {
@@ -216,9 +221,9 @@ func (s *setupHTTP) handleManaged(w http.ResponseWriter, r *http.Request, path s
 	case "status", "resources":
 		method = http.MethodGet
 	case "connect", "preview", "change/preview", "doctor", "credential/forget", "credential/retry":
-	case "apply", "remove", "change/recover", "migrate":
+	case "apply", "remove", "change/recover", "migrate", "password/reset":
 		status = http.StatusAccepted
-		if !s.standalone && (action == "migrate" || s.access != nil) {
+		if !s.standalone && (action == "migrate" || s.access != nil || s.remoteMode == "webui-password") {
 			setupError(w, 409, "Open the standalone setup command to restart or replace the managed service.")
 			return true
 		}
@@ -296,6 +301,11 @@ func (a *gatewayApp) remoteStatus(home string) http.HandlerFunc {
 			}
 		} else if auth.email != "" && auth.origin != "" {
 			out["configured"], out["active"], out["mode"], out["publicOrigin"], out["allowedEmail"], out["identity"], out["expiresAt"] = true, true, "quick-tunnel", auth.origin, auth.email, identity, nil
+		} else if a.local != nil && a.local.mode == "webui-password" {
+			out["configured"], out["active"], out["mode"], out["publicOrigin"] = true, true, a.local.mode, a.local.origin
+			if !auth.expires.IsZero() {
+				out["expiresAt"] = auth.expires.UnixMilli()
+			}
 		} else {
 			dir := filepath.Join(home, ".config", "codex-remote-web")
 			if desktop {
@@ -309,7 +319,14 @@ func (a *gatewayApp) remoteStatus(home string) http.HandlerFunc {
 			if receipt != nil {
 				recovery := desktopPendingChange(receipt.IdentityChange) || desktopPendingChange(receipt.ConfigurationChange)
 				if receipt.Phase == "complete" || recovery {
-					out["configured"], out["active"], out["mode"], out["publicOrigin"] = true, false, "cloudflare-access", "https://"+receipt.Input.Hostname
+					mode := receipt.Input.AuthMode
+					if mode == "" {
+						mode = "cloudflare-access"
+					}
+					if mode == "password" {
+						mode = "webui-password"
+					}
+					out["configured"], out["active"], out["mode"], out["publicOrigin"] = true, false, mode, "https://"+receipt.Input.Hostname
 					out["allowedEmail"], out["teamDomain"], out["identity"], out["expiresAt"] = receipt.Input.Email, receipt.TeamDomain, nil, nil
 					if recovery {
 						out["recoveryRequired"] = true

@@ -77,7 +77,7 @@ async function macReport(dir, major, installer, sha, commit) {
 }
 
 export async function verifyCandidate(directory, tag, commit, { manualHash = '', manualVersion = '' } = {}) {
-  assert.match(tag, /^v\d+\.\d+\.\d+-beta\.\d+$/);
+  assert.match(tag, /^v\d+\.\d+\.\d+(?:-beta\.\d+)?$/);
   assert.match(commit, /^[a-f0-9]{40}$/);
   const run = await json(join(directory, 'run.json'));
   assert.equal(run.head_sha, commit);

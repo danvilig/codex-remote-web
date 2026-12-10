@@ -164,6 +164,17 @@ export function isRequestAuthorized({ remoteAddress, hostHeader, authorization, 
   return false;
 }
 
+export function fixedPasswordOriginAllowed({ hostHeader, origin, fetchSite, method, pathname }, publicOrigin) {
+  let expected;
+  try { expected = new URL(publicOrigin); } catch { return false; }
+  if (!expected.hostname || expected.protocol !== 'https:' || expected.origin !== publicOrigin || String(hostHeader || '').toLowerCase() !== expected.host.toLowerCase()) return false;
+  if (origin && origin !== publicOrigin) return false;
+  if (fetchSite === 'cross-site') {
+    return method === 'GET' && (pathname === '/' || pathname === '/index.html' || /^\/settings(?:\/[^/]+)?\/?$/.test(pathname));
+  }
+  return true;
+}
+
 export function resolveSafeRegularFile(root, relativePath) {
   try {
     const canonicalRoot = realpathSync(root);

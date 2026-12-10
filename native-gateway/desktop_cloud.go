@@ -153,7 +153,8 @@ func cloudConflict(message string) error { return desktopFailure(409, "", messag
 func validCloudInput(input desktopRemoteInput, create bool) bool {
 	return desktopResourceID.MatchString(input.AccountID) && desktopResourceID.MatchString(input.ZoneID) &&
 		(create || desktopResourceID.MatchString(input.TunnelID)) && input.Port >= 1024 && input.Port <= 65535 &&
-		len(input.Hostname) <= 253 && desktopHostname.MatchString(input.Hostname) && len(input.Email) <= 254 && desktopEmail.MatchString(input.Email)
+		len(input.Hostname) <= 253 && desktopHostname.MatchString(input.Hostname) &&
+		(input.AuthMode == "password" && (input.SessionDays == 7 || input.SessionDays == 30) || input.AuthMode != "password" && len(input.Email) <= 254 && desktopEmail.MatchString(input.Email))
 }
 
 type desktopCloudSnapshot struct {
@@ -201,12 +202,16 @@ func (a *desktopAgent) cloudSnapshot(ctx context.Context, client desktopCloud, i
 	var allApps []map[string]any
 	jobs := []func() error{
 		func() error { return client.get(ctx, "/zones/"+input.ZoneID, &zone) },
-		func() error { return client.get(ctx, base+"/access/organizations", &org) },
-		func() (err error) { allApps, err = client.list(ctx, appPath); return err },
 		func() (err error) {
 			snapshot.DNS, err = client.list(ctx, cloudDNSQuery(dnsPath, input.Hostname))
 			return err
 		},
+	}
+	if input.AuthMode != "password" {
+		jobs = append(jobs,
+			func() error { return client.get(ctx, base+"/access/organizations", &org) },
+			func() (err error) { allApps, err = client.list(ctx, appPath); return err },
+		)
 	}
 	if !create {
 		jobs = append(jobs, func() error { return client.get(ctx, tunnelPath, &tunnel) }, func() error { return client.get(ctx, configPath, &config) }, func() error { return client.get(ctx, tunnelPath+"/connections", &connections) })
@@ -228,13 +233,17 @@ func (a *desktopAgent) cloudSnapshot(ctx context.Context, client desktopCloud, i
 	if name == "" || cloudObject(zone["account"])["id"] != input.AccountID || input.Hostname != name && !strings.HasSuffix(input.Hostname, "."+name) {
 		return snapshot, desktopFailure(400, "", "The hostname must belong to the selected account and zone.")
 	}
-	snapshot.TeamDomain = cloudString(org["auth_domain"])
-	if !desktopTeamDomain.MatchString(snapshot.TeamDomain) {
-		return snapshot, desktopFailure(400, "", "Cloudflare Team Domain is not configured.")
+	if input.AuthMode != "password" {
+		snapshot.TeamDomain = cloudString(org["auth_domain"])
+		if !desktopTeamDomain.MatchString(snapshot.TeamDomain) {
+			return snapshot, desktopFailure(400, "", "Cloudflare Team Domain is not configured.")
+		}
 	}
-	for _, app := range allApps {
-		if cloudAppMatches(app, input.Hostname) {
-			snapshot.Apps = append(snapshot.Apps, app)
+	if input.AuthMode != "password" {
+		for _, app := range allApps {
+			if cloudAppMatches(app, input.Hostname) {
+				snapshot.Apps = append(snapshot.Apps, app)
+			}
 		}
 	}
 	if create {

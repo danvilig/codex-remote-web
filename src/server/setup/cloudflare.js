@@ -52,14 +52,18 @@ export function resourceId(value) {
 export function setupInput(input) {
   const hostname = String(input.hostname || '').trim().toLowerCase();
   const email = String(input.email || '').trim().toLowerCase();
+  const authMode = input.authMode || 'cloudflare-access';
+  const sessionDays = Number(input.sessionDays || 7);
+  if (!['password', 'cloudflare-access'].includes(authMode)) throw new SetupError('Choose a valid login method.');
+  if (authMode === 'password' && ![7, 30].includes(sessionDays)) throw new SetupError('Choose a 7-day or 30-day session.');
   if (hostname.length > 253 || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(hostname)) throw new SetupError('Enter a full hostname without a scheme or path.');
-  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new SetupError('Enter the one email address allowed to sign in.');
+  if (authMode === 'cloudflare-access' && (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) throw new SetupError('Enter the one email address allowed to sign in.');
   const port = Number(input.port);
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new SetupError('Choose a local service port between 1024 and 65535.');
   const create = input.tunnelMode === 'create';
   const tunnelName = String(input.tunnelName || 'Codex Remote Web').trim();
   if (create && (!tunnelName || tunnelName.length > 60 || /[\r\n\x00-\x1f]/.test(tunnelName))) throw new SetupError('Enter a Tunnel name between 1 and 60 characters.');
-  return { accountId: resourceId(input.accountId), zoneId: resourceId(input.zoneId), ...(create ? { tunnelMode: 'create', tunnelName } : { tunnelId: resourceId(input.tunnelId) }), ...(input.confirmLocal === true ? { confirmLocal: true } : {}), hostname, email, port };
+  return { authMode, ...(authMode === 'password' ? { sessionDays } : {}), accountId: resourceId(input.accountId), zoneId: resourceId(input.zoneId), ...(create ? { tunnelMode: 'create', tunnelName } : { tunnelId: resourceId(input.tunnelId) }), ...(input.confirmLocal === true ? { confirmLocal: true } : {}), hostname, ...(authMode === 'cloudflare-access' ? { email } : {}), port };
 }
 export function matchesHost(pattern, hostname) {
   const host = String(pattern || '').replace(/^https?:\/\//, '').split('/')[0].toLowerCase();
