@@ -12,6 +12,7 @@ permissions:
   contents: read
 jobs:
   safari-window:
+    if: github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/codex/macos26-dmg-control'
     runs-on: xcode-27
     timeout-minutes: 6
     steps:
@@ -31,3 +32,105 @@ jobs:
           include-hidden-files: true
           path: .artifacts/safari-*
           if-no-files-found: error
+
+
+  # One-off, dispatch-only experiment. Do not merge this branch into a release
+  # branch; the normal workflow and the candidate verifier remain unchanged.
+  stable-dmg-control:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'danvilig/codex-remote-web' && github.ref == 'refs/heads/codex/macos26-dmg-control'
+    name: Exact baseline DMG control (macOS 26 ARM64)
+    runs-on: macos-26
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    env:
+      SOURCE_RUN: '48338144738'
+      SOURCE_COMMIT: bd0d6cf89dc01f578b50a0f3b4f1f1bfd8d28faa
+      DMG_SHA256: 54fb7a25bdd63095dff57037173a7fde5c2b3f7f9bc1eb4768bb4ca4cb551001
+      PORTABLE_SHA256: 85510b66b7757e4be80fc98e16d7420ffb5681fed2bf00bf9d7392cffcf20d45
+      CODEX_WEBUI_EXPECT_MACOS_MAJOR: '26'
+      CODEX_WEBUI_EXPECT_NATIVE_GATEWAY: '1'
+    steps:
+      - name: Check out the original installer test and fixture
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_COMMIT }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+      - name: Verify provenance from the protected develop build
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN}" |
+            jq -e --arg commit "$SOURCE_COMMIT" --arg repo "$GITHUB_REPOSITORY" '
+              .workflow_id == 419943008 and .event == "push" and .head_branch == "develop"
+              and .head_sha == $commit and .repository.full_name == $repo
+              and .run_attempt == 1 and .status == "completed" and .conclusion == "failure"
+            ' > /dev/null
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RUN}/attempts/1/jobs?per_page=100" |
+            jq -e '
+              any(.jobs[]; .name == "package-darwin-arm64" and .conclusion == "success" and .labels == ["macos-15"])
+              and any(.jobs[]; .name == "validate-dmg-macos-27-arm64" and .conclusion == "failure" and .labels == ["xcode-27"])
+            ' > /dev/null
+      - name: Download the original macOS 15 package and acceptance
+        uses: actions/download-artifact@v4
+        with:
+          name: release-darwin-arm64
+          run-id: ${{ env.SOURCE_RUN }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/source-macos15
+      - name: Download the original macOS 27 negative control
+        uses: actions/download-artifact@v4
+        with:
+          name: validation-macos-27-arm64
+          run-id: ${{ env.SOURCE_RUN }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/source-macos27
+      - name: Verify exact hashes and prior positive/negative controls
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          version="$(node -p 'require("./package.json").version')"
+          dmg="codex-remote-web-${version}-macos-arm64.dmg"
+          portable="codex-remote-web-${version}-macos-arm64.tar.gz"
+          for major in 15 27; do
+            path="$RUNNER_TEMP/source-macos$major"
+            jq -e --arg commit "$SOURCE_COMMIT" --arg dmg "$dmg" --arg sha "$DMG_SHA256" --argjson major "$major" '
+              .sourceCommit == $commit and .installer == $dmg and .sha256 == $sha
+              and .system.major == $major and .system.expectedMajor == $major and .system.arch == "arm64"
+              and (if $major == 15 then .status == "passed" and .checks.installedDesktopLaunchUiAndLifecycle == true
+                   else .status == "failed" and .failureCode == "MACOS_VISIBLE_COMPOSITE" and .checks.installedDesktopLaunchAndLifecycle == true end)
+            ' "$path/macos-installation-check.json" > /dev/null
+            jq -e --argjson major "$major" '
+              [.sidebarInkPixels, .reopenedSidebarInkPixels.close, .reopenedSidebarInkPixels.minimize]
+              | if $major == 15 then all(.[]; type == "number" and . > 100) else all(.[]; . == 0) end
+            ' "$path/macos-desktop-lifecycle.json" > /dev/null
+          done
+          cd "$RUNNER_TEMP/source-macos15/release"
+          printf '%s  %s\n' "$DMG_SHA256" "$dmg" "$PORTABLE_SHA256" "$portable" | shasum -a 256 -c -
+          {
+            echo "CODEX_WEBUI_INSTALLER=$PWD/$dmg"
+            echo "CODEX_WEBUI_PORTABLE_ARCHIVE=$PWD/$portable"
+          } >> "$GITHUB_ENV"
+      - run: bun install --frozen-lockfile
+      - name: Mount, install, launch, close/reopen and minimize/restore the exact DMG
+        run: bun tests/browser/installer.e2e.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: diagnostic-macos26-baseline-dmg
+          include-hidden-files: true
+          path: |
+            .artifacts/macos-installer-native.png
+            .artifacts/macos-desktop-*.png
+            .artifacts/macos-installation-check.json
+            .artifacts/macos-native-menus.json
+            .artifacts/macos-desktop-lifecycle.json
+          if-no-files-found: warn
