@@ -121,7 +121,13 @@ jobs:
           } >> "$GITHUB_ENV"
       - run: bun install --frozen-lockfile
       - name: Mount, install, launch, close/reopen and minimize/restore the exact DMG
-        run: bun tests/browser/installer.e2e.mjs
+        shell: bash
+        run: |
+          # Runs from a clean checkout; prior-build inputs live in RUNNER_TEMP.
+          # The original installer harness captures Finder before it makes this directory.
+          mkdir -p .artifacts
+          test -w .artifacts
+          bun tests/browser/installer.e2e.mjs
       - uses: actions/upload-artifact@v4
         if: always()
         with:
