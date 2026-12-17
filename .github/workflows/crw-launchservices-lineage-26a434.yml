@@ -1,0 +1,67 @@
+name: "CRW #36 Old 26A434 LaunchServices Comparator"
+
+on:
+  push:
+    branches: ['codex/macos27-launchservices-lineage-26a434']
+    paths: ['.github/workflows/crw-launchservices-lineage-26a434.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  old-26a434-launchservices:
+    if: ${{ github.repository == 'danvilig/codex-remote-web' && github.ref == 'refs/heads/codex/macos27-launchservices-lineage-26a434' && github.event.created == true && github.run_attempt == 1 }}
+    runs-on: xcode-27
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Test admission policy without a GUI
+        shell: bash
+        run: bash .github/diagnostics/crw-36-launchservices-lineage/run-26a434-launchservices.sh --test-policy
+      - name: Compare same owned window through ordinary LaunchServices
+        shell: bash
+        run: bash .github/diagnostics/crw-36-launchservices-lineage/run-26a434-launchservices.sh --ci-launchservices-lineage
+      - name: Upload only three-layer fixture evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: crw-36-old-26a434-launchservices
+          path: |
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-runtime.txt
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-self-test.txt
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-preflight.txt
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-sign.txt
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-launch.json
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-app-policy.json
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-launch-log.txt
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-reopen.txt
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-capture.txt
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-wk-internal.png
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-target-a0-before.json
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-target-a0-after.json
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-external-cg-a0.png
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-external-sck-a0.png
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-target-a1-before.json
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-target-a1-after.json
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-external-cg-a1.png
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-external-sck-a1.png
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-target-a1r-before.json
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-target-a1r-after.json
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-external-cg-a1r.png
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-external-sck-a1r.png
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-target-b-before.json
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-target-b-after.json
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-external-cg-b.png
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-external-sck-b.png
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-target-c-before.json
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-target-c-after.json
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-external-cg-c.png
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-external-sck-c.png
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-target-a2-before.json
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-target-a2-after.json
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-external-cg-a2.png
+            ${{ runner.temp }}/crw-26a434-launchservices-evidence/fixture-external-sck-a2.png
+          if-no-files-found: warn
+          retention-days: 3
