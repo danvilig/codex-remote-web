@@ -1,0 +1,41 @@
+name: "CRW #36 Old 26A434 Layer Diagnostic"
+
+on:
+  push:
+    branches: ['codex/macos27-layer-lineage-26a434']
+    paths: ['.github/workflows/crw-layer-lineage-26a434.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  old-26a434-three-layer:
+    if: ${{ github.repository == 'danvilig/codex-remote-web' && github.ref == 'refs/heads/codex/macos27-layer-lineage-26a434' && github.event.created == true && github.run_attempt == 1 }}
+    runs-on: xcode-27
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Test admission policy without a GUI
+        shell: bash
+        run: bash .github/diagnostics/crw-36-layer-lineage/run-26a434-lineage.sh --test-policy
+      - name: Capture the exact fixture window on old 26A434 only
+        shell: bash
+        run: bash .github/diagnostics/crw-36-layer-lineage/run-26a434-lineage.sh --ci-old-lineage
+      - name: Upload only three-layer fixture evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: crw-36-old-26a434-three-layer
+          path: |
+            ${{ runner.temp }}/crw-26a434-layer-evidence/fixture-runtime.txt
+            ${{ runner.temp }}/crw-26a434-layer-evidence/fixture-self-test.txt
+            ${{ runner.temp }}/crw-26a434-layer-evidence/fixture-host.txt
+            ${{ runner.temp }}/crw-26a434-layer-evidence/fixture-capture.txt
+            ${{ runner.temp }}/crw-26a434-layer-evidence/fixture-target.json
+            ${{ runner.temp }}/crw-26a434-layer-evidence/fixture-external-cg.png
+            ${{ runner.temp }}/crw-26a434-layer-evidence/fixture-external-sck.png
+            ${{ runner.temp }}/crw-26a434-layer-evidence/fixture-wk-internal.png
+          if-no-files-found: warn
+          retention-days: 3

@@ -1,0 +1,457 @@
+import AppKit
+import CoreGraphics
+import ImageIO
+import Metal
+import QuartzCore
+import ScreenCaptureKit
+import WebKit
+
+// Test-only. Never shipped with CRW. GUI commands are for an isolated GitHub-hosted job.
+struct Fault: Error, CustomStringConvertible {
+    let description: String
+    init(_ message: String) { description = message }
+}
+struct Rect: Codable {
+    let x: Double, y: Double, w: Double, h: Double
+    init(_ x: Double, _ y: Double, _ w: Double, _ h: Double) {
+        self.x = x; self.y = y; self.w = w; self.h = h
+    }
+    init(_ r: CGRect) { self.init(r.minX, r.minY, r.width, r.height) }
+    func moved(_ dx: Double, _ dy: Double) -> Self { .init(x + dx, y + dy, w, h) }
+    var cg: CGRect { .init(x: x, y: y, width: w, height: h) }
+}
+struct Marker {
+    let name: String, box: Rect, rgb: [Int], threshold: Double
+    init(_ name: String, _ box: Rect, _ rgb: [Int], _ threshold: Double = 0.90) {
+        self.name = name; self.box = box; self.rgb = rgb; self.threshold = threshold
+    }
+    func moved(_ dx: Double, _ dy: Double) -> Self { .init(name, box.moved(dx, dy), rgb, threshold) }
+}
+let nativeMarkers = [
+    Marker("AppKit opaque", Rect(46, 62, 100, 35), [255, 128, 0]),
+    Marker("AppKit text", Rect(36, 12, 208, 26), [255, 255, 255], 0.025)
+]
+let metalMarker = Marker("Metal opaque", Rect(366, 55, 135, 36), [0, 255, 255])
+let webBox = Rect(20, 150, 600, 180)
+let webMarkers = [
+    Marker("WebKit background", Rect(480, 110, 50, 35), [20, 45, 100]),
+    Marker("WebKit magenta", Rect(34, 32, 70, 38), [255, 0, 255]),
+    Marker("WebKit green", Rect(170, 32, 70, 38), [0, 255, 0]),
+    Marker("WebKit text", Rect(24, 108, 310, 47), [255, 255, 255], 0.025)
+]
+let html = """
+<!doctype html><meta charset="utf-8">
+<style>
+body{margin:0;background:#142d64;color:white;font:bold 32px monospace}
+i,b,span{position:absolute} i,b{top:22px;width:105px;height:62px}
+i{left:24px;background:#f0f} b{left:160px;background:#0f0}
+span{left:24px;top:110px}
+</style><i></i><b></b><span id="marker">CRW WK TEXT</span>
+"""
+struct Target: Codable {
+    let id: UInt32, pid: Int32, frame: Rect
+    let offsetX: Double, offsetY: Double, scale: Double
+    let appVisible: Bool, appActive: Bool, windowKey: Bool, windowOcclusionMask: UInt
+    let metalDevice: String?, metalCommandCompleted: Bool
+    let domVisibility: String, domFocus: Bool, domWidth: Double, domHeight: Double, domMarker: String
+    let webKitBuild: String, systemBuild: String
+    var markers: [Marker] {
+        (nativeMarkers + [metalMarker] + webMarkers.map { $0.moved(webBox.x, webBox.y) })
+            .map { $0.moved(offsetX, offsetY) }
+    }
+}
+struct Candidate {
+    let id: UInt32, pid: Int32, layer: Int, onScreen: Bool, frame: Rect
+}
+func validate(_ c: Candidate, for t: Target) -> Bool {
+    c.id == t.id && c.pid == t.pid && c.layer == 0 && c.onScreen && t.appVisible
+        && abs(c.frame.x - t.frame.x) <= 2 && abs(c.frame.y - t.frame.y) <= 2
+        && abs(c.frame.w - t.frame.w) <= 2 && abs(c.frame.h - t.frame.h) <= 2
+        && (600...700).contains(c.frame.w)
+        && (350...430).contains(c.frame.h)
+}
+func candidates(_ id: UInt32) -> [Candidate] {
+    let rows = CGWindowListCopyWindowInfo([.optionIncludingWindow, .excludeDesktopElements], id)
+    return (rows as? [[String: Any]] ?? []).compactMap { row in
+        guard let id = row[kCGWindowNumber as String] as? UInt32,
+              let pid = row[kCGWindowOwnerPID as String] as? Int32,
+              let layer = row[kCGWindowLayer as String] as? Int,
+              let rawBounds = row[kCGWindowBounds as String] as? [String: CGFloat],
+              let x = rawBounds["X"], let y = rawBounds["Y"], let w = rawBounds["Width"], let h = rawBounds["Height"]
+        else { return nil }
+        return Candidate(id: id, pid: pid, layer: layer, onScreen: row[kCGWindowIsOnscreen as String] as? Bool ?? false,
+                         frame: Rect(x, y, w, h))
+    }
+}
+func run(_ path: String, _ args: [String]) throws {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: path); p.arguments = args
+    try p.run(); p.waitUntilExit()
+    guard p.terminationStatus == 0 else { throw Fault("process exit \(p.terminationStatus)") }
+}
+func readImage(_ url: URL) throws -> CGImage {
+    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let image = CGImageSourceCreateImageAtIndex(src, 0, nil)
+    else { throw Fault("missing or undecodable PNG: \(url.lastPathComponent)") }
+    return image
+}
+func saveImage(_ image: CGImage, _ url: URL) throws {
+    guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+    else { throw Fault("PNG encoder failed") }
+    try png.write(to: url, options: .atomic)
+}
+struct Score {
+    let name: String, matched: Int, total: Int, threshold: Double
+    var pass: Bool { total > 0 && Double(matched) / Double(total) >= threshold }
+}
+func measure(_ image: CGImage, points: Rect, markers: [Marker]) throws -> [Score] {
+    let w = image.width, h = image.height
+    let sx = Double(w) / points.w, sy = Double(h) / points.h
+    guard (0.9...3.1).contains(sx), (0.9...3.1).contains(sy), abs(sx - sy) <= 0.015 else {
+        throw Fault("capture geometry mismatch: \(w)x\(h) for \(points.w)x\(points.h) points")
+    }
+    // Fixed top-left sRGB RGBA raster. Synthetic PNG roundtrip tests validate orientation.
+    guard let sRGB = CGColorSpace(name: CGColorSpace.sRGB),
+          let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                             space: sRGB, bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue |
+                                CGImageAlphaInfo.premultipliedLast.rawValue),
+          let bytes = ctx.data?.assumingMemoryBound(to: UInt8.self) else {
+        throw Fault("no sRGB RGBA buffer")
+    }
+    ctx.setBlendMode(.copy)
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+    return try markers.map { m in
+        let left = Int(ceil(m.box.x * sx)), right = Int(floor((m.box.x + m.box.w) * sx))
+        let top = Int(ceil(m.box.y * sy)), bottom = Int(floor((m.box.y + m.box.h) * sy))
+        guard left >= 0, top >= 0, right <= w, bottom <= h, left < right, top < bottom
+        else { throw Fault("ROI outside capture: \(m.name)") }
+        var good = 0
+        for y in top..<bottom {
+            for x in left..<right {
+                let i = 4 * (y * w + x)
+                if bytes[i+3] >= 250 && (0..<3).allSatisfy({ abs(Int(bytes[i+$0]) - m.rgb[$0]) <= 24 }) {
+                    good += 1
+                }
+            }
+        }
+        return Score(name: m.name, matched: good, total: (bottom - top) * (right - left), threshold: m.threshold)
+    }
+}
+func report(_ label: String, _ image: CGImage, _ points: Rect, _ markers: [Marker]) throws -> [Score] {
+    let scores = try measure(image, points: points, markers: markers)
+    for s in scores { print("\(label) \(s.name): \(s.matched)/\(s.total) \(s.pass ? "present" : "missing")") }
+    return scores
+}
+
+final class SoftwareSurface: NSView {
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(srgbRed: 0.11, green: 0.14, blue: 0.18, alpha: 1).setFill()
+        bounds.fill()
+        NSColor(srgbRed: 1, green: 128.0 / 255, blue: 0, alpha: 1).setFill()
+        CGRect(x: 36, y: 52, width: 150, height: 58).fill()
+    }
+}
+@MainActor final class Fixture: NSObject, NSApplicationDelegate, WKNavigationDelegate {
+    let output: URL
+    let window = NSWindow(contentRect: CGRect(x: 130, y: 140, width: 640, height: 360),
+                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    let web: WKWebView
+    let gpu = MTLCreateSystemDefaultDevice()
+    let metal = CAMetalLayer()
+    var gpuCompleted = false
+    var navigationHandled = false
+
+    init(output: URL) {
+        self.output = output
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        web = WKWebView(frame: webBox.cg, configuration: config)
+        super.init()
+    }
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Absolute lifetime cap; no change to other applications or system services.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 52) { exit(4) }
+        let root = SoftwareSurface(frame: CGRect(x: 0, y: 0, width: 640, height: 360))
+        let label = NSTextField(labelWithString: "CRW APPKIT")
+        label.frame = CGRect(x: 36, y: 12, width: 210, height: 30)
+        label.font = .monospacedSystemFont(ofSize: 24, weight: .bold)
+        label.textColor = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+        root.addSubview(label)
+        let pane = NSView(frame: CGRect(x: 345, y: 40, width: 180, height: 72))
+        pane.wantsLayer = true
+        if let gpu {
+            metal.device = gpu; metal.pixelFormat = .bgra8Unorm_srgb
+            metal.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+            metal.isOpaque = true; metal.frame = pane.bounds
+            metal.allowsNextDrawableTimeout = true
+            pane.layer?.addSublayer(metal)
+        }
+        root.addSubview(pane)
+        web.navigationDelegate = self; root.addSubview(web)
+        window.title = "CRW test-only compositor control"
+        window.isReleasedWhenClosed = false
+        window.colorSpace = .sRGB; window.contentView = root
+        window.makeKeyAndOrderFront(nil); NSApp.activate()
+        if let q = gpu?.makeCommandQueue() {
+            metal.drawableSize = CGSize(width: pane.bounds.width * window.backingScaleFactor,
+                                        height: pane.bounds.height * window.backingScaleFactor)
+            if let d = metal.nextDrawable(), let c = q.makeCommandBuffer() {
+                let pass = MTLRenderPassDescriptor()
+                pass.colorAttachments[0].texture = d.texture
+                pass.colorAttachments[0].loadAction = .clear
+                pass.colorAttachments[0].storeAction = .store
+                pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 1, 1, 1)
+                if let encoder = c.makeRenderCommandEncoder(descriptor: pass) {
+                    encoder.endEncoding(); c.present(d)
+                    c.addCompletedHandler { [weak self] buffer in
+                        let completed = buffer.status == .completed
+                        Task { @MainActor in self?.gpuCompleted = completed }
+                    }
+                    c.commit()
+                }
+            }
+        }
+        web.loadHTMLString(html, baseURL: nil)
+    }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard !navigationHandled else { return }
+        navigationHandled = true
+        Task { @MainActor in
+            do {
+                for _ in 0..<18 {
+                    if window.isVisible && window.isKeyWindow && window.occlusionState.contains(.visible) { break }
+                    try await Task.sleep(for: .milliseconds(180))
+                }
+                try await Task.sleep(for: .milliseconds(700))
+                try await publish()
+                try await takeInternalAfterExternal()
+            } catch { fputs("fixture: \(error)\n", stderr); exit(3) }
+        }
+    }
+    func publish() async throws {
+        let id = UInt32(window.windowNumber), pid = getpid()
+        guard window.isVisible, !window.isMiniaturized, window.occlusionState.contains(.visible),
+              let cg = candidates(id).first(where: { $0.id == id && $0.pid == pid && $0.onScreen && $0.layer == 0 })
+        else { throw Fault("own window never became visible") }
+        let dom = try await web.evaluateJavaScript("""
+          ({vis:document.visibilityState,focus:document.hasFocus(),w:innerWidth,h:innerHeight,
+            marker:document.getElementById('marker')?.textContent ?? ''})
+        """) as? [String: Any] ?? [:]
+        let content = window.contentRect(forFrameRect: window.frame)
+        let kit = Bundle(for: WKWebView.self).object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
+        var size = 256
+        var build = [CChar](repeating: 0, count: size)
+        let sys = sysctlbyname("kern.osversion", &build, &size, nil, 0) == 0 ? String(cString: build) : "unknown"
+        let t = Target(id: id, pid: pid, frame: cg.frame, offsetX: content.minX - window.frame.minX,
+                       offsetY: window.frame.maxY - content.maxY, scale: window.backingScaleFactor,
+                       appVisible: window.isVisible, appActive: NSApp.isActive, windowKey: window.isKeyWindow,
+                       windowOcclusionMask: window.occlusionState.rawValue,
+                       metalDevice: gpu?.name, metalCommandCompleted: gpuCompleted,
+                       domVisibility: dom["vis"] as? String ?? "unknown", domFocus: dom["focus"] as? Bool ?? false,
+                       domWidth: dom["w"] as? Double ?? 0, domHeight: dom["h"] as? Double ?? 0,
+                       domMarker: dom["marker"] as? String ?? "",
+                       webKitBuild: kit, systemBuild: sys)
+        let e = JSONEncoder(); e.outputFormatting = [.sortedKeys, .prettyPrinted]
+        let data = try e.encode(t)
+        try data.write(to: output.appendingPathComponent("fixture-target.json"), options: .atomic)
+    }
+    func takeInternalAfterExternal() async throws {
+        let request = output.appendingPathComponent("fixture-capture-complete")
+        for _ in 0..<48 {
+            if FileManager.default.fileExists(atPath: request.path) { break }
+            try await Task.sleep(for: .seconds(1))
+        }
+        guard FileManager.default.fileExists(atPath: request.path) else {
+            throw Fault("external capture never completed")
+        }
+        print("fixture post-capture: visible=\(window.isVisible) key=\(window.isKeyWindow) occlusionMask=\(window.occlusionState.rawValue)")
+        let snapshot = WKSnapshotConfiguration()
+        snapshot.rect = web.bounds; snapshot.afterScreenUpdates = true
+        var internalSaved = false
+        do {
+            let wk = try await web.takeSnapshot(configuration: snapshot)
+            if let rendered = wk.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                try saveImage(rendered, output.appendingPathComponent("fixture-wk-internal.png"))
+                internalSaved = true
+            }
+        } catch { print("fixture internal snapshot failed: \((error as NSError).domain) \((error as NSError).code)") }
+        try Data((internalSaved ? "saved" : "unavailable").utf8).write(
+            to: output.appendingPathComponent("fixture-internal-complete"), options: .atomic
+        )
+    }
+}
+
+@available(macOS 15.0, *)
+func capture(_ output: URL, owner: Int32) async throws -> Bool {
+    let manifest = output.appendingPathComponent("fixture-target.json")
+    // A fresh, private directory for each harness run makes the metadata/PNG provenance unique.
+    for _ in 0..<46 {
+        if FileManager.default.fileExists(atPath: manifest.path) { break }
+        try await Task.sleep(for: .seconds(1))
+    }
+    let d = try Data(contentsOf: manifest)
+    let t = try JSONDecoder().decode(Target.self, from: d)
+    guard t.pid == owner, owner != getpid(), owner > 1 else { throw Fault("wrong fixture PID") }
+    guard CGPreflightScreenCaptureAccess() else { throw Fault("screen capture preflight denied; no prompt requested") }
+    func validateCG() throws {
+        guard candidates(t.id).contains(where: { validate($0, for: t) }) else {
+            throw Fault("target window ID/PID/bounds/layer/visibility no longer match")
+        }
+    }
+    print("fixture identity: \(t.id)/\(t.pid); macOS \(t.systemBuild), WebKit \(t.webKitBuild)")
+    print("fixture state: app active=\(t.appActive) key=\(t.windowKey) occlusionMask=\(t.windowOcclusionMask); DOM \(t.domVisibility) focus=\(t.domFocus) \(t.domWidth)x\(t.domHeight); Metal \(t.metalDevice ?? "none") completed=\(t.metalCommandCompleted)")
+    var probes: [[Score]] = []
+    do {
+        try validateCG()
+        let pending = output.appendingPathComponent("pending-target-cg.png")
+        defer { try? FileManager.default.removeItem(at: pending) }
+        try run("/usr/sbin/screencapture", ["-x", "-o", "-l", String(t.id), pending.path])
+        try validateCG()
+        let score = try report("CLI/WindowServer", readImage(pending), t.frame, t.markers)
+        try FileManager.default.moveItem(at: pending, to: output.appendingPathComponent("fixture-external-cg.png"))
+        probes.append(score)
+    } catch { print("CLI/WindowServer invalid: \(error)") }
+    do {
+        try validateCG()
+        let windows = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        guard let window = windows.windows.first(where: {
+            $0.owningApplication?.processID == t.pid && $0.windowID == t.id && $0.isOnScreen
+                && $0.windowLayer == 0 && abs($0.frame.minX - t.frame.x) <= 2
+                && abs($0.frame.minY - t.frame.y) <= 2 && abs($0.frame.width - t.frame.w) <= 2
+                && abs($0.frame.height - t.frame.h) <= 2
+        }) else { throw Fault("ScreenCaptureKit did not return the exact target") }
+        let config = SCStreamConfiguration()
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let scale = Double(filter.pointPixelScale)
+        guard (1...3).contains(scale) else { throw Fault("invalid SCK scale") }
+        config.width = Int((t.frame.w * scale).rounded())
+        config.height = Int((t.frame.h * scale).rounded())
+        config.showsCursor = false; config.ignoreShadowsSingleWindow = true
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        try validateCG()
+        let score = try report("ScreenCaptureKit", image, t.frame, t.markers)
+        try saveImage(image, output.appendingPathComponent("fixture-external-sck.png"))
+        probes.append(score)
+    } catch {
+        let e = error as NSError
+        print("ScreenCaptureKit invalid: \(error) [\(e.domain):\(e.code)]")
+    }
+    // Take the WK reference *after* both external reads; snapshot must not refresh the layer under test.
+    try Data().write(to: output.appendingPathComponent("fixture-capture-complete"), options: .atomic)
+    let internalComplete = output.appendingPathComponent("fixture-internal-complete")
+    for _ in 0..<8 {
+        if FileManager.default.fileExists(atPath: internalComplete.path) { break }
+        try await Task.sleep(for: .seconds(1))
+    }
+    if let snapshot = try? readImage(output.appendingPathComponent("fixture-wk-internal.png")) {
+        _ = try report("WK internal", snapshot, webBox, webMarkers)
+    } else { print("WK internal: unavailable") }
+    let trueDOM = t.domVisibility == "visible" && t.domMarker == "CRW WK TEXT"
+        && abs(t.domWidth - webBox.w) <= 1 && abs(t.domHeight - webBox.h) <= 1
+    if !(trueDOM && t.metalCommandCompleted) {
+        print("Diagnostic INCONCLUSIVE: visible fixture DOM or real Metal completion absent")
+    }
+    return trueDOM && t.metalCommandCompleted && probes.count == 2
+        && probes.allSatisfy { $0.allSatisfy(\.pass) }
+}
+
+// Independent synthetic control. Manually paints scanlines, never launches AppKit or asks permissions.
+func synthetic(_ w: Int, _ h: Int, _ fills: [(Rect, [Int])], transparent: Bool = false) throws -> CGImage {
+    var pixels = Array(repeating: UInt8(0), count: w * h * 4)
+    for i in stride(from: 3, to: pixels.count, by: 4) { pixels[i] = transparent ? 0 : 255 }
+    for (r, rgb) in fills {
+        for y in Int(r.y)..<Int(r.y+r.h) {
+            for x in Int(r.x)..<Int(r.x+r.w) {
+                let i = 4*(y*w+x)
+                for k in 0..<3 { pixels[i+k] = UInt8(rgb[k]) }
+            }
+        }
+    }
+    guard let prov = CGDataProvider(data: Data(pixels) as CFData),
+          let sRGB = CGColorSpace(name: CGColorSpace.sRGB),
+          let image = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w*4,
+                              space: sRGB, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue |
+                                CGBitmapInfo.byteOrder32Big.rawValue), provider: prov, decode: nil,
+                              shouldInterpolate: false, intent: .defaultIntent)
+    else { throw Fault("synthetic raster encoding") }
+    return image
+}
+func selfTest() throws {
+    var passes = 0
+    func expect(_ name: String, _ result: Bool) throws {
+        guard result else { throw Fault("FAILED \(name)") }
+        passes += 1; print("PASS \(name)")
+    }
+    let t = Target(id: 318, pid: 451, frame: Rect(140,70,640,390), offsetX: 0, offsetY: 28, scale: 1,
+                   appVisible: true, appActive: true, windowKey: true, windowOcclusionMask: 2,
+                   metalDevice: "synthetic", metalCommandCompleted: true, domVisibility: "visible",
+                   domFocus: true, domWidth: 600, domHeight: 180, domMarker: "CRW WK TEXT",
+                   webKitBuild: "synthetic", systemBuild: "synthetic")
+    // Hard-coded coordinates/colors independent of Target.markers; thin lines represent actual glyph density.
+    let fills: [(Rect, [Int])] = [
+        (Rect(36,80,150,58),[255,128,0]), (Rect(50,45,100,4),[255,255,255]),
+        (Rect(345,68,180,72),[0,255,255]), (Rect(20,178,600,180),[20,45,100]),
+        (Rect(44,200,105,62),[255,0,255]), (Rect(180,200,105,62),[0,255,0]), (Rect(48,301,125,6),[255,255,255])
+    ]
+    func scores(_ f: [(Rect, [Int])]) throws -> [Score] {
+        try measure(synthetic(640,390,f), points: t.frame, markers: t.markers)
+    }
+    try expect("1x aligned software/Metal/WK markers", try scores(fills).allSatisfy(\.pass))
+    let doubled = fills.map { (Rect($0.0.x*2, $0.0.y*2, $0.0.w*2, $0.0.h*2), $0.1) }
+    try expect("2x Retina normalization", try measure(synthetic(1280,780,doubled), points:t.frame, markers:t.markers).allSatisfy(\.pass))
+    let temp = FileManager.default.temporaryDirectory.appendingPathComponent("crw-rgba-\(UUID().uuidString).png")
+    defer { try? FileManager.default.removeItem(at: temp) }
+    try saveImage(synthetic(640,390,fills),temp)
+    try expect("encoded PNG retains orientation/boxes", try measure(readImage(temp),points:t.frame,markers:t.markers).allSatisfy(\.pass))
+    try expect("blank rejection", try scores([]).allSatisfy { !$0.pass })
+    let noMetal = try scores(fills.enumerated().filter { $0.offset != 2 }.map(\.element))
+    try expect("missing just Metal distinguished", noMetal.filter { !$0.pass }.map(\.name) == ["Metal opaque"])
+    let noWKForeground = try scores(Array(fills.prefix(4)))
+    try expect("WK background only/lost foreground", noWKForeground.filter { !$0.pass }.map(\.name) ==
+        ["WebKit magenta", "WebKit green", "WebKit text"])
+    let displaced = try scores(Array(fills.prefix(4)) + [(Rect(510,201,90,50),[255,0,255])])
+    try expect("same color elsewhere cannot pass ROI", !displaced.first { $0.name == "WebKit magenta" }!.pass)
+    let alpha = try measure(synthetic(640,390,fills,transparent:true),points:t.frame,markers:t.markers)
+    try expect("transparent marker pixels rejected", alpha.allSatisfy { !$0.pass })
+    do {
+        _ = try measure(synthetic(640,330,[]), points:t.frame, markers:t.markers)
+        throw Fault("wrong capture geometry accepted")
+    } catch let e as Fault {
+        try expect("wrong aspect geometry rejected", e.description.hasPrefix("capture geometry mismatch"))
+    }
+    func c(_ id: UInt32 = 318, _ pid: Int32 = 451, _ visible: Bool = true, _ rect: Rect = Rect(140,70,640,390)) -> Candidate {
+        Candidate(id:id,pid:pid,layer:0,onScreen:visible,frame:rect)
+    }
+    try expect("exact ID & owner positive",validate(c(),for:t))
+    try expect("wrong window ID rejected",!validate(c(319),for:t))
+    try expect("wrong window owner rejected",!validate(c(318,448),for:t))
+    try expect("hidden window rejected",!validate(c(318,451,false),for:t))
+    try expect("same-process window-sharing indicator rejected",!validate(c(318,451,true,Rect(140,70,66,20)),for:t))
+    print("PASS \(passes) fixture controls; no WindowServer capture attempted")
+}
+
+@main struct Main {
+    @MainActor static func main() async {
+        do {
+            let args = Array(CommandLine.arguments.dropFirst())
+            if args == ["--self-test"] { try selfTest(); return }
+            let env = ProcessInfo.processInfo.environment
+            guard env["GITHUB_ACTIONS"] == "true", env["RUNNER_ENVIRONMENT"] == "github-hosted", args.count >= 2 else {
+                throw Fault("GUI commands are restricted to a GitHub-hosted Actions job; use --self-test locally")
+            }
+            let out = URL(fileURLWithPath: args[1], isDirectory: true)
+            if args.count == 2 && args[0] == "--serve" {
+                let app = NSApplication.shared; app.setActivationPolicy(.regular)
+                let fixture = Fixture(output: out); app.delegate = fixture
+                withExtendedLifetime(fixture) { app.run() }
+            } else if args.count == 3 && args[0] == "--capture", let pid = Int32(args[2]) {
+                if try await !capture(out, owner: pid) { exit(2) }
+            } else { throw Fault("invalid arguments") }
+        } catch {
+            fputs("\(error)\n", stderr); exit(1)
+        }
+    }
+}
+
