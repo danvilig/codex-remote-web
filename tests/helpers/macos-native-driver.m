@@ -28,7 +28,9 @@ static void reply(NSDictionary *request, id value, NSError *error) {
         [NSFileHandle.fileHandleWithStandardOutput writeData:[@"\n" dataUsingEncoding:NSUTF8StringEncoding]];
     }
 }
+#import "../diagnostics/crw36-installed/PositiveControl.h"
 static void command(NSDictionary *request) {
+    if ([request[@"action"] isEqual:@"crw36OwnedControl"]) { crw36Control(request); return; }
     WKWebView *webView = nil;
     for (NSWindow *window in NSApp.windows) { webView = findWebView(window.contentView); if (webView) break; }
     NSString *action = request[@"action"];

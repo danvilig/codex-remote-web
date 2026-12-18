@@ -2,39 +2,91 @@ import assert from 'node:assert/strict';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createInterface } from 'node:readline';
-import { mkdtemp, mkdir, cp, writeFile, readFile, access, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, cp, writeFile, readFile, access, realpath, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
+import { once } from 'node:events';
 import { desktopConfig, desktopDirectory } from '../../src/shared/desktop-config.js';
-import { writePrivate } from '../../src/server/desktop/private-store.js';
+import { readPrivate, writePrivate } from '../../src/server/desktop/private-store.js';
 import { agentRequest } from '../../desktop/client.js';
 import { macosSidebarSamples, macosVisibleSidebarThreshold } from '../../scripts/macos-validation.ts';
+// Do not import browser-runtime in the controlled route: that helper makes
+// .artifacts at module evaluation. Admission precedes every resource allocation.
+const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
+const controlled=process.env.CRW36_LOCAL_DRIVER_ENABLE==='installed-window-controlled';
+let observer, work, hardCleanup, cleanupLease;
+const cleanupBudget=()=>cleanupLease??=hardCleanup.sub(8000);
+async function emit(state, code) {
+  const receipt=typeof state==='string'?{state,diagnosticOnly:true,productAcceptance:false}:state;
+  await new Promise((done,reject)=>process.stdout.write(JSON.stringify(receipt)+'\n',error=>error?reject(error):done()));
+  process.exitCode=code;
+}
+if(controlled) {
+  try {
+    const {Deadline}=await import('../diagnostics/crw36-installed/budget.mjs');
+    observer=await import('../diagnostics/crw36-installed/observe.mjs');
+    work=Deadline.after(115000);
+    hardCleanup=new Deadline(work.endMs+8000,work.now);
+    assert.equal(process.platform,'darwin');
+    await observer.admitInstalledObservation(root,work.sub(10000));
+    // Use the installer-selected executable, never a free-standing opt-in app.
+    await observer.verifyInstalledExecutable(process.env,work.sub(3500));
+    assert(/^[a-f0-9]{64}$/.test(process.env.CRW36_CUSTODY_NONCE||''));
+  } catch {
+    await emit('unstaged_or_unqualified_installed_entry',64);
+  }
+} else {
+  await import('../helpers/browser-runtime.mjs');
+}
+if(controlled && process.exitCode===64) {
+  // No local fixture directory, port, compiler or app process exists yet.
+  process.exit(64);
+}
 // This harness runs under pinned Node; avoid Bun-only build helpers here.
-async function command(args, cwd, { timeoutMs = 60000 } = {}) {
-  const { stdout } = await promisify(execFile)(args[0], args.slice(1), { cwd, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 });
+async function command(args,cwd,{timeoutMs=60000,budget}={}) {
+  const cap=budget?.remaining(timeoutMs)??timeoutMs;
+  const {stdout}=await promisify(execFile)(args[0],args.slice(1),{
+    cwd,timeout:cap,maxBuffer:8*1024*1024,...(budget?{killSignal:'SIGKILL'}:{})});
+  budget?.remaining();
   return stdout.trim();
 }
-import { root } from '../helpers/browser-runtime.mjs';
-
-assert.equal(process.platform, 'darwin');
-const executable = process.env.CODEX_WEBUI_DESKTOP_EXECUTABLE;
+assert.equal(process.platform,'darwin');
+const executable=process.env.CODEX_WEBUI_DESKTOP_EXECUTABLE;
 assert.ok(executable);
-const home = await mkdtemp(join(tmpdir(), 'macos-native-')), directory = desktopDirectory(home);
-const port = await new Promise(resolve => { const probe = createServer(); probe.listen(0, '127.0.0.1', () => { const value = probe.address().port; probe.close(() => resolve(value)); }); });
-const fixture = join(home, 'codex-fixture.mjs'), codex = join(home, 'codex');
-await cp(join(root, 'tests/fixtures/codex'), fixture);
-await cp(join(root, 'tests/fixtures/product-demo.mjs'), join(home, 'product-demo.mjs'));
-const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
-await writeFile(codex, `#!/bin/sh\nif [ "\${1-}" = "--version" ]; then printf 'codex-fixture 0.1\\n'; exit 0; fi\nexec ${quote(process.execPath)} ${quote(fixture)} "$@"\n`, { mode: 0o700 });
-await writePrivate(join(directory, 'config.json'), desktopConfig({ initialized: true, enabled: false, autostart: false, cwd: home, codex, port, language: 'en' }, home));
-const driver = join(home, 'NativeTestDriver.dylib');
-await command(['xcrun', 'clang', '-dynamiclib', '-fobjc-arc', '-framework', 'AppKit', '-framework', 'WebKit', '-mmacosx-version-min=15.0', join(root, 'tests/helpers/macos-native-driver.m'), '-o', driver], root, { stream: true, timeoutMs: 60000 });
-const env = { ...process.env, HOME: home, CODEX_HOME: join(home, '.codex'), CODEX_AUTH_PATH: join(home, 'auth.json'), DYLD_INSERT_LIBRARIES: driver };
-let application;
-async function launch() {
+let home,directory,env,application,launchAttempted=false,spawnedChild;
+async function setup(budget) {
+  const io=op=>budget?budget.io(op):op();
+  budget?.remaining(); home=await mkdtemp(join(tmpdir(),'macos-native-')); budget?.remaining();
+  directory=desktopDirectory(home);
+  const port=await new Promise((resolve,reject)=>{
+    const probe=createServer();
+    probe.once('error',reject);
+    const signal=budget?AbortSignal.timeout(budget.remaining(1500)):undefined;
+    signal?.addEventListener('abort',()=>reject(new Error('controlled port reservation timed out')),{once:true});
+    probe.listen({host:'127.0.0.1',port:0,signal},()=>{
+      const value=probe.address().port;
+      probe.close(err=>err?reject(err):resolve(value));
+    });
+  });
+  const fixture=join(home,'codex-fixture.mjs'),codex=join(home,'codex');
+  await io(()=>cp(join(root,'tests/fixtures/codex'),fixture));
+  await io(()=>cp(join(root,'tests/fixtures/product-demo.mjs'),join(home,'product-demo.mjs')));
+  const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+  await io(()=>writeFile(codex, `#!/bin/sh\nif [ "\${1-}" = "--version" ]; then printf 'codex-fixture 0.1\\n'; exit 0; fi\nexec ${quote(process.execPath)} ${quote(fixture)} "$@"\n`, { mode: 0o700 }));
+  await io(()=>writePrivate(join(directory,'config.json'),desktopConfig({initialized:true,enabled:false,autostart:false,cwd:home,codex,port,language:'en'},home)));
+  const driver=join(home,'NativeTestDriver.dylib');
+  await command(['xcrun','clang','-dynamiclib','-fobjc-arc','-framework','AppKit','-framework','WebKit','-mmacosx-version-min=15.0',join(root,'tests/helpers/macos-native-driver.m'),'-o',driver],root,{timeoutMs:60000,budget});
+  env={...process.env,HOME:home,CODEX_HOME:join(home,'.codex'),CODEX_AUTH_PATH:join(home,'auth.json'),DYLD_INSERT_LIBRARIES:driver};
+}
+if(!controlled)await setup();
+async function launch(budget) {
+  budget?.remaining();
+  if(controlled)launchAttempted=true;
   const child = spawn(executable, [], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  if(controlled)spawnedChild=child;
   child.stdin.on('error', () => {});
   const pending = new Map(); let sequence = 0, logs = '';
   child.stderr.on('data', chunk => { logs += chunk; });
@@ -47,15 +99,28 @@ async function launch() {
   });
   child.on('error', error => { for (const item of pending.values()) { clearTimeout(item.timer); item.reject(error); } pending.clear(); });
   child.on('exit', code => { for (const item of pending.values()) { clearTimeout(item.timer); item.reject(new Error(`Native app exited ${code}: ${logs}`)); } pending.clear(); });
-  const request = (action, extra = {}) => new Promise((resolve, reject) => {
+  const request = (action, extra = {}, timeout = 30000) => new Promise((resolve, reject) => {
     const id = ++sequence;
-    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`Native request timed out: ${action}; ${logs}`)); }, 30000);
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`Native request timed out: ${action}; ${logs}`)); }, timeout);
     pending.set(id, { resolve, reject, timer }); child.stdin.write(JSON.stringify({ id, action, ...extra }) + '\n');
   });
-  const evaluate = script => request('evaluate', { script });
+  const evaluate = (script,timeout) => request('evaluate', { script },timeout);
   const app = { child, request, evaluate, logs: () => logs };
   application = app;
-  await waitFor(async () => evaluate("return Boolean(document.querySelector('#localAddress')?.textContent.startsWith('http://'))"), 'rendered native window');
+  if(budget) {
+    const ready=budget.sub(15000);
+    for (;;) {
+      const cap=ready.remaining(1000);
+      assert(child.exitCode===null&&child.signalCode===null);
+      try {
+        if(await evaluate("return Boolean(document.querySelector('#localAddress')?.textContent.startsWith('http://'))",cap))break;
+      } catch { /* retry only while the original launch budget still admits a read */ }
+      await ready.pause(150);
+    }
+    ready.remaining();
+  } else {
+    await waitFor(async () => evaluate("return Boolean(document.querySelector('#localAddress')?.textContent.startsWith('http://'))"), 'rendered native window');
+  }
   return app;
 }
 async function waitFor(probe, label) {
@@ -132,6 +197,81 @@ async function closeApplication() {
   await waitFor(() => current.child.exitCode !== null, 'real tray exit');
   assert.equal(current.child.exitCode, 0);
   current.child.stdin.destroy(); application = null;
+}
+if (controlled) {
+  let receipt={state:'installed_observation_unqualified',diagnosticOnly:true,productAcceptance:false};
+  let helperPID,backgroundPID,installation,appExited=false,helperPidGone=false,backgroundPidGone=false,descriptorAbsent=false,homeAbsent=false;
+  try {
+    await setup(work);
+    await launch(work);
+    const installedExecutable=await work.io(()=>realpath(executable));
+    const descriptor=await work.io(()=>readPrivate(join(directory,'agent.json')));
+    assert(Number.isSafeInteger(descriptor?.pid)&&descriptor.pid>1&&typeof descriptor.installation==='string');
+    assert.equal(await work.io(()=>realpath(descriptor.installation)),installedExecutable);
+    installation=descriptor.installation;
+    helperPID=descriptor.pid;
+    receipt=await observer.observeInstalled({app:application,executable,root,agentPID:helperPID,recordFamily:pid=>{backgroundPID=pid;},work,cleanup:cleanupBudget});
+  } catch {
+    // No existing full-display or rendered state diagnostics in this route.
+  } finally {
+    try {
+      const cleanup=cleanupBudget();
+      if(launchAttempted) {
+        const app=application, child=spawnedChild;
+        assert(child&&app?.child===child);
+        const stopped=()=>child.exitCode!==null||child.signalCode!==null;
+        const waitBounded=async(ms)=>{
+          if(stopped())return true;
+          return Promise.race([once(child,'exit').then(()=>true).catch(()=>false),
+            delay(cleanup.remaining(ms)).then(stopped)]);
+        };
+        await app.request('quit',{},cleanup.remaining(750)).catch(()=>{});
+        if(!await waitBounded(1200)) {
+          cleanup.remaining();
+          child.kill('SIGKILL');
+          if(!await waitBounded(1800))throw new Error('observable owned child exit missing');
+        }
+        appExited=stopped();
+        assert(appExited);
+      }
+      if(helperPID&&installation) {
+        await agentRequest(directory,'shutdown',undefined,{expectedInstallation:installation,timeoutMs:cleanup.remaining(500)}).catch(()=>{});
+        // Fail if B never independently bound the exact background parent.
+        assert(Number.isSafeInteger(backgroundPID)&&backgroundPID>1);
+        const gateway=cleanup.sub(1600);
+        for(;;) {
+          gateway.remaining();
+          const gone=pid=>{
+            try {process.kill(pid,0);return false;}
+            catch(error) {return error.code==='ESRCH';}
+          };
+          const exactPidGone=gone(helperPID), exactBackgroundGone=gone(backgroundPID);
+          const absent=Symbol('fixture descriptor absent');
+          const descriptor=await gateway.io(()=>readPrivate(join(directory,'agent.json'),absent)).catch(()=>false);
+          if(exactPidGone&&exactBackgroundGone&&descriptor===absent) {
+            helperPidGone=true;backgroundPidGone=true;descriptorAbsent=true;break;
+          }
+          await gateway.pause(100);
+        }
+      } else if(launchAttempted) {
+        throw new Error('fixture helper unresolved after launch');
+      }
+      if(home) {
+        await command(['/bin/rm','-rf',home],root,{timeoutMs:1500,budget:cleanup});
+        try {await cleanup.io(()=>stat(home));}
+        catch(error) {if(error.code==='ENOENT')homeAbsent=true;else throw error;}
+        assert(homeAbsent);
+      } else {
+        homeAbsent=true;
+      }
+    } catch {
+      receipt={state:'installed_fixture_settlement_unconfirmed',diagnosticOnly:true,productAcceptance:false};
+    }
+  }
+  // Direct private pipe to the verified staged installer, not a CI artifact.
+  await emit({...receipt,custodyNonce:process.env.CRW36_CUSTODY_NONCE,
+    custody:{nodeScope:'direct-stdio-child',launchAttempted,appExited,helperPidGone,backgroundPidGone,descriptorAbsent,homeAbsent}},43);
+  process.exit(43);
 }
 const menus = [];
 let visibleCompositeFailure;
