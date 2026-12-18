@@ -9,6 +9,8 @@ const BROWSER_RPC_METHODS = new Set([
   "thread/list",
   "thread/read",
   "thread/delete",
+  "thread/archive",
+  "thread/name/set",
   "thread/unarchive",
   "thread/resume",
   "thread/turns/list",

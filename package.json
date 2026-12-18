@@ -45,7 +45,7 @@
     "test:docker": "bun tests/browser/docker.e2e.mjs",
     "verify:release": "bun scripts/verify-release.ts",
     "test:conversation-tools:native": "bun tests/live/conversation-tools-native.mjs",
-    "test:workspace-features": "bun tests/browser/workspace-interactions.e2e.mjs && bun tests/browser/thread-model-sync.e2e.mjs && bun tests/browser/attachments.e2e.mjs && bun tests/browser/conversation-tools.e2e.mjs && bun tests/browser/explorer-side-composer.e2e.mjs && bun tests/browser/temporary-side-chat.e2e.mjs && bun tests/browser/file-editor.e2e.mjs && bun run test:progress && bun run test:delivery && bun run test:shared-server && bun run test:developer-tools",
+    "test:workspace-features": "bun tests/browser/workspace-interactions.e2e.mjs && bun tests/browser/sidebar-actions.e2e.mjs && bun tests/browser/thread-model-sync.e2e.mjs && bun tests/browser/attachments.e2e.mjs && bun tests/browser/conversation-tools.e2e.mjs && bun tests/browser/explorer-side-composer.e2e.mjs && bun tests/browser/temporary-side-chat.e2e.mjs && bun tests/browser/file-editor.e2e.mjs && bun run test:progress && bun run test:delivery && bun run test:shared-server && bun run test:developer-tools",
     "test:developer-tools": "bun tests/browser/developer-tools.e2e.mjs",
     "test:webkit": "bun tests/browser/webkit-acceptance.e2e.mjs",
     "test:performance": "bun tests/browser/history-performance.e2e.mjs",

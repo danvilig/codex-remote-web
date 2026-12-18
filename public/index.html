@@ -390,6 +390,16 @@
     </div>
   </div>
 </dialog>
+<dialog class="thread-delete-dialog" id="renameDialog" aria-labelledby="renameTitle">
+  <form method="dialog">
+    <h2 id="renameTitle"></h2>
+    <input id="renameInput" aria-labelledby="renameTitle" autocomplete="off" autofocus required>
+    <div class="thread-delete-actions">
+      <button class="settings-action" type="button" id="renameCancel">Cancel</button>
+      <button class="settings-action" type="submit" value="save">Save</button>
+    </div>
+  </form>
+</dialog>
 <dialog class="thread-delete-dialog" id="threadDeleteDialog" aria-labelledby="threadDeleteTitle" aria-describedby="threadDeleteDescription">
   <form method="dialog"><h2 id="threadDeleteTitle">Delete thread</h2><p id="threadDeleteDescription" data-i18n-ignore></p><div class="thread-delete-actions"><button class="settings-action" type="submit" value="cancel" autofocus>Cancel</button><button class="settings-action thread-delete-confirm" type="submit" value="delete">Delete</button></div></form>
 </dialog>

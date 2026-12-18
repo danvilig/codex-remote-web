@@ -10,6 +10,7 @@ const projectHistory = ['older-project-chat', 'oldest-project-chat'];
 let questionEmitted = false;
 let configVersion = 1;
 const archivedIds = new Set(['archived-one', 'archived-two']);
+let archiveFailureUsed = false;
 const restoredIds = new Set();
 const resources=process.env.CODEX_WEBUI_FIXTURE_RESOURCES==='true',disabledSkills=new Set(),createdThreads=new Map(),pluginState={installed:true,enabled:true};let sequence=0;
 const conversationTools=process.env.CODEX_WEBUI_FIXTURE_CONVERSATION_TOOLS==='true',goals=new Map(),histories=new Map(),sideRequests=new Map();
@@ -34,6 +35,7 @@ if(conversationTools) histories.set('thread-A', [
  {id:'first-turn',status:'completed',durationMs:65000,items:[{id:'user-one',type:'userMessage',content:[{type:'text',text:'First question'}]},{id:'work-one',type:'agentMessage',phase:'commentary',text:'PRIVATE_WORK_LOG'},{id:'answer-one',type:'agentMessage',phase:'final_answer',text:'# Final summary\n\n'+Array.from({length:18},(_,i)=>`Paragraph ${i+1}: The completed work is ready to review.`).join('\n\n')}]},
  {id:'second-turn',status:'completed',items:[{id:'user-two',type:'userMessage',content:[{type:'text',text:'Second question'}]},{id:'answer-two',type:'agentMessage',phase:'final_answer',text:'Later answer.'}]}
 ]);
+const namesById = new Map(process.env.CODEX_WEBUI_FIXTURE_SIDEBAR ? [['thread-A', '项目规划'], ['thread-B', '侧栏验收'], ['input-thread', '需求讨论']] : []);
 const threadModels = new Map();
 if (process.env.CODEX_WEBUI_FIXTURE_MODEL_SYNC === 'true' || process.env.CODEX_WEBUI_FIXTURE_SIDEBAR === '1') {
   threadModels.set('thread-A', { model: 'gpt-second-fixture', reasoningEffort: 'low' });
@@ -42,7 +44,7 @@ if (process.env.CODEX_WEBUI_FIXTURE_MODEL_SYNC === 'true' || process.env.CODEX_W
     threadModels.set('resume-target', { model: 'gpt-test-fixture', reasoningEffort: 'medium' });
   }
 }
-const thread = id => ({ id, ...threadModels.get(id), ephemeral:createdThreads.get(id)?.ephemeral===true, name: productDemo && id === demoThreadId ? demoName : id, cwd:createdThreads.get(id)?.cwd||(projectHistory.includes(id)&&projectHistoryCwd)||(id==='thread-B'&&process.env.CODEX_WEBUI_FIXTURE_OTHER_CWD)||cwd, recencyAt: { [demoThreadId]: 40, 'thread-A': 30, 'thread-B': 20, 'input-thread': 10 }[id] || 1, createdAt: { 'thread-A': 1, 'thread-B': 3, 'input-thread': 2 }[id] || 1, turns: histories.get(id)||[], status: { type: 'idle' } });
+const thread = id => ({ id, ...threadModels.get(id), ephemeral:createdThreads.get(id)?.ephemeral===true, name: namesById.get(id) ?? (productDemo && id === demoThreadId ? demoName : id), cwd:createdThreads.get(id)?.cwd||(projectHistory.includes(id)&&projectHistoryCwd)||(id==='thread-B'&&process.env.CODEX_WEBUI_FIXTURE_OTHER_CWD)||cwd, recencyAt: { [demoThreadId]: 40, 'thread-A': 30, 'thread-B': 20, 'input-thread': 10 }[id] || 1, createdAt: { 'thread-A': 1, 'thread-B': 3, 'input-thread': 2 }[id] || 1, turns: histories.get(id)||[], status: { type: 'idle' } });
 for await (const line of createInterface({ input: process.stdin })) {
   const message = JSON.parse(line);
   if (!message.method) {
@@ -103,8 +105,16 @@ for await (const line of createInterface({ input: process.stdin })) {
       ids = [projectHistory[cursor === 'older-page' ? 1 : 0]];
       result.nextCursor = cursor ? null : 'older-page';
     }
+    if (!archived) ids = ids.filter(id => !archivedIds.has(id));
     result.data = ids.map(id => ({ ...thread(id), ...(id === 'archived-two' ? { source: { subAgent: { parentThreadId: 'thread-A' } }, cwd: cwd + '/demo-project' } : { source: projectHistory.includes(id) ? 'appServer' : 'cli' }) })).filter(item => !filter || item.cwd === filter);
   }
+  else if (message.method === 'thread/archive' && process.env.CODEX_WEBUI_FIXTURE_ARCHIVE_FAIL_ID === message.params.threadId && !archiveFailureUsed) {
+    archiveFailureUsed = true;
+    send({ id: message.id, error: { code: -1, message: 'Fixture archive failed' } });
+    continue;
+  }
+  else if (message.method === 'thread/archive') archivedIds.add(message.params.threadId);
+  else if (message.method === 'thread/name/set') namesById.set(message.params.threadId, message.params.name);
   else if (message.method === 'thread/unarchive') { archivedIds.delete(message.params.threadId); restoredIds.add(message.params.threadId); result = { thread: thread(message.params.threadId) }; }
   else if(progressFixture && message.method==='thread/read' && message.params.threadId==='progress-fail' && !progressReadFailed){progressReadFailed=true;setTimeout(()=>send({id:message.id,error:{code:-1,message:'Fixture read unavailable'}}),100);continue;}
   else if (message.method === 'thread/read') result = { thread: thread(message.params.threadId) };
