@@ -1,0 +1,24 @@
+name: CRW 36 owned display comparator (diagnostic only)
+on:
+  push:
+    branches: [codex/crw36-owned-display-aba]
+permissions:
+  contents: read
+jobs:
+  owned_display_once:
+    if: >-
+      github.repository == 'danvilig/codex-remote-web' &&
+      github.event.repository.private == false &&
+      github.actor == github.repository_owner &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      github.run_attempt == '1'
+    runs-on: xcode-27
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Compile Apple SDK fixture and compare owned-window scalars once if admitted
+        run: /usr/bin/python3 -B -I tests/diagnostics/crw36-display-style/run_pair.py --hosted-once
