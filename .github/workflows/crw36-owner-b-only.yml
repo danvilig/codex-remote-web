@@ -1,0 +1,42 @@
+# One isolated hosted diagnostic only. No deployment, upload, or ordinary installer acceptance.
+name: CRW 36 stock-installed WindowServer predicates
+on:
+  push:
+    branches: [codex/crw36-owner-window-predicates]
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: crw36-owner-window-predicates
+  cancel-in-progress: false
+jobs:
+  installed_owner_b_only_once:
+    if: >-
+      github.repository == 'danvilig/codex-remote-web' &&
+      github.repository_id == '1442411350' &&
+      github.actor == 'danvilig' && github.actor_id == '230506945' &&
+      github.triggering_actor == 'danvilig' &&
+      github.event.repository.private == false &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      github.event.before == '0000000000000000000000000000000000000000' &&
+      github.event.after == github.sha && github.run_attempt == '1' &&
+      vars.CRW36_WINDOWPRED_APPROVED_HEAD != '' && github.sha == vars.CRW36_WINDOWPRED_APPROVED_HEAD
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: .node-version
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version-file: .bun-version
+      - name: Verify first owner attempt and check one stock-installed window
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CRW36_WINDOWPRED_APPROVED_HEAD: ${{ vars.CRW36_WINDOWPRED_APPROVED_HEAD }}
+        run: /usr/bin/python3 -E -s -B tests/diagnostics/crw36-owner-b-only/entry.py
