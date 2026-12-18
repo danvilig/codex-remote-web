@@ -88,6 +88,7 @@ final class BackgroundSession: NSObject, NSApplicationDelegate {
 @MainActor
 final class DesktopApplication: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply {
     var window: NSWindow!, webView: WKWebView!
+    private var initialNavigationRequested = false
     @objc var statusItem: NSStatusItem!
     var locale = "en", uiLock: Int32 = -1
     var nativeStrings: [String: [String: String]] = [:]
@@ -165,7 +166,6 @@ final class DesktopApplication: NSObject, NSApplicationDelegate, NSWindowDelegat
         container.addSubview(webView)
         let viewController = NSViewController(); viewController.view = container
         window.contentViewController = viewController; window.center()
-        webView.load(URLRequest(url: desktopURL))
     }
     func showSettings() {
         guard let window else { return }
@@ -173,6 +173,11 @@ final class DesktopApplication: NSObject, NSApplicationDelegate, NSWindowDelegat
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        // Request the initial page after presenting its real host window.
+        // Later settings requests and reopen events preserve the loaded page.
+        guard !initialNavigationRequested else { return }
+        initialNavigationRequested = true
+        webView.load(URLRequest(url: desktopURL))
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showSettings(); return false }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }

@@ -1,0 +1,43 @@
+# Separate no-upload product preview. Not the Mac15-built release gate.
+name: CRW 36 private macOS 27 product preview
+on:
+  push:
+    branches: [codex/crw36-product-preview-swift-custody]
+permissions:
+  contents: read
+concurrency:
+  group: crw36-product-preview-swift-custody
+  cancel-in-progress: false
+jobs:
+  product_dmg_preview_once:
+    if: >-
+      github.repository == 'danvilig/codex-remote-web' &&
+      github.repository_id == '1442411350' &&
+      github.actor == 'danvilig' && github.actor_id == '230506945' &&
+      github.triggering_actor == 'danvilig' &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      github.event.before == '0000000000000000000000000000000000000000' &&
+      github.event.after == github.sha && github.run_attempt == '1' &&
+      vars.CRW36_PRODUCT_SWIFT_APPROVED_HEAD != '' && github.sha == vars.CRW36_PRODUCT_SWIFT_APPROVED_HEAD
+    runs-on: xcode-27
+    timeout-minutes: 38
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: .node-version
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version-file: .bun-version
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: native-gateway/go.mod
+          cache: false
+      - name: Build and exercise the exact DMG privately, without publishing evidence files
+        env:
+          CRW36_PRODUCT_SWIFT_APPROVED_HEAD: ${{ vars.CRW36_PRODUCT_SWIFT_APPROVED_HEAD }}
+        run: /usr/bin/python3 -E -s -B tests/diagnostics/crw36-product-preview/preview.py
