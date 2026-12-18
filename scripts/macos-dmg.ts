@@ -44,8 +44,11 @@ export function finderLayoutScript(mount: string) {
 export { installationHelp } from './macos-guide.ts';
 import { installationHelp } from './macos-guide.ts';
 
-export async function detachMacVolume(mount: string, root: string) {
+export async function detachMacVolume(mount: string, root: string, beforeAttempt?: () => void) {
   for (let attempt = 0; ; attempt++) {
+    // A diagnostic caller may require exact mount identity. Its refusal is
+    // outside stock hdiutil error handling, and can never be retried.
+    beforeAttempt?.();
     try { await command(['hdiutil', 'detach', mount], root, { timeoutMs: 30_000 }); return; }
     catch (error) {
       if (attempt === 5 || !String(error).includes('Resource busy')) throw error;
