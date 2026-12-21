@@ -138,7 +138,38 @@ try {
     });
     const conversation=page.locator('#conversation'),latest=page.locator('#conversationLatest');
     await page.waitForFunction(()=>{const el=document.querySelector('#conversation');return el.scrollTop>200;});
+    const prompt=page.locator('#prompt'), expandComposer=page.locator('#expandMobileComposer');
+    if(width<=720) {
+      await prompt.fill('未发送的草稿');
+      await conversation.evaluate(el=>{el.scrollTop=0;});
+      await latest.waitFor();
+      assert(await prompt.isVisible(), 'scrolling keeps a focused composer open');
+      await conversation.focus();
+      await latest.click();
+      await page.waitForFunction(()=>document.querySelector('#conversation').scrollTop>200);
+    }
     await conversation.evaluate(el=>{el.scrollTop=0;});await latest.waitFor();
+    if(width<=720) {
+      await expandComposer.waitFor();
+      assert.equal(await prompt.isVisible(),false);
+      await screenshot(page,`${name}-composer-collapsed`);
+      await expandComposer.click();
+      assert.equal(await prompt.inputValue(),'未发送的草稿');
+      assert.equal(await prompt.evaluate(el=>el===document.activeElement),true);
+      await conversation.focus();
+      await latest.click();
+      await page.waitForFunction(()=>document.querySelector('#conversation').scrollTop>200);
+      await conversation.evaluate(el=>{el.scrollTop=0;});
+      await expandComposer.waitFor();
+      await conversation.evaluate(el=>{el.scrollTop=el.scrollHeight;});
+      await prompt.waitFor();
+      assert.equal(await prompt.inputValue(),'未发送的草稿');
+      await page.waitForFunction(()=>document.querySelector('#conversation').scrollTop>200);
+      await conversation.evaluate(el=>{el.scrollTop=0;});
+      await expandComposer.waitFor();
+    } else {
+      assert(await prompt.isVisible());
+    }
     await page.evaluate(()=>globalThis.__codexWebuiDebug.notify('item/agentMessage/delta',{threadId:'thread-A',turnId:'design-stream',itemId:'stream-answer',delta:'\n\n流式更新。'}));
     await page.locator('[data-turn-id=design-stream] .message-text').filter({hasText:'流式更新。'}).waitFor();
     assert.equal(await conversation.evaluate(el=>el.scrollTop),0);

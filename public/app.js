@@ -591,7 +591,7 @@ addEventListener('codex-webui:open-side-chat',event=>{const thread=event.detail;
 const projectOptions=createComposerProjects({anchor:$('#composerProjectButton'),state,t,icon:codexIcon,choose:path=>{startNewTask();path==='~'?setProjectless():setWorkspace(path);},add:openFolderPicker,isRemoved:path=>workspaceNavigation.hasRemovedProject(path)});
 composerDelivery=createServerComposerDelivery({anchor:$('#sendButton'),host:$('#composer'),t,icon:codexIcon,menu:workspaceMenu,rpc,importLegacy:importLegacyQueuedMessage,context:()=>({threadId:state.active?.id,turnId:activeTurnId(),cwd:state.active?.cwd,canCheck:navigator.onLine&&state.connected&&!accessSession?.required,ready:navigator.onLine&&state.connected&&!conversationLoad&&!composerSubmission&&!accessSession?.required}),onError:error=>toast(t(threadInputErrorMessage(error)),5200),onAccepted:receipt=>{if(receipt.threadId===state.active?.id)scheduleActiveThreadSync(0);},onChange:syncComposerSubmitState,onCopied:()=>toast(t('Copied'))});
 const composerAttachments=createComposerAttachments({state,t,menu:workspaceMenu,anchor:document.querySelector('[data-composer-control="add"]'),prompt:$('#prompt'),draftKey:()=>composerDraftKey,toast,setBusy:busy=>{state.attachmentsUploading=busy;syncComposerSubmitState();},openFiles:()=>openUtilityPanel('files'),togglePlan:()=>setPlanMode(!state.planMode),extraItems:()=>composerTools.menuItems(),applyToDraft:(key,mentions)=>{saveComposerDraft();const draft=composerDrafts.get(key);draft.mentions=[...new Map([...draft.mentions,...mentions].map(item=>[item.id,item])).values()];composerDrafts.set(key,draft);if(composerDraftKey===key)restoreComposerDraft(key);}});
-const fileBrowser=createFileExplorer({container:$('#sideFileContent'),search:$('#sideFileSearch'),cwd:()=>state.active?.cwd||(state.projectless?state.config.home:state.workspaceContext?.cwd||state.config.defaultCwd),t,menu:workspaceMenu,toast,reference:text=>{const input=$('#prompt');input.value+=`${input.value?' ':''}${text} `;input.dispatchEvent(new Event('input',{bubbles:true}));if(overlayPanelsEnabled())setSidePanelOpen(false);input.focus();},openImage:openImageViewer,openChat:openThread,rpc,isCurrent:()=>!$('#sidePanel').hidden&&!$('#utilityPanelContent').hidden});
+const fileBrowser=createFileExplorer({container:$('#sideFileContent'),search:$('#sideFileSearch'),cwd:()=>state.active?.cwd||(state.projectless?state.config.home:state.workspaceContext?.cwd||state.config.defaultCwd),t,menu:workspaceMenu,toast,reference:text=>{const input=$('#prompt');input.value+=`${input.value?' ':''}${text} `;input.dispatchEvent(new Event('input',{bubbles:true}));if(overlayPanelsEnabled())setSidePanelOpen(false);if(narrowComposerLayout.matches&&!expandMobileComposer.hidden)setMobileComposerCollapsed(false);requestAnimationFrame(()=>input.focus());},openImage:openImageViewer,openChat:openThread,rpc,isCurrent:()=>!$('#sidePanel').hidden&&!$('#utilityPanelContent').hidden});
 addEventListener('codex-webui:attachment-reference',()=>{renderContextTray();syncComposerSubmitState();$('#prompt').focus();});
 let filesWorkspaceKey='';
 const currentFilesWorkspaceKey=()=>`${state.active?.id||''}:${state.active?.cwd||(state.projectless?state.config.home:state.workspaceContext?.cwd||state.config.defaultCwd)}`;
@@ -672,6 +672,7 @@ async function warmPinnedConversations(){
   }
 }
 function selectConversation(thread){
+  setMobileComposerCollapsed(false);
   if(state.active?.id!==thread.id)threadModelOverride=false;
   resetActiveThreadSync();setActiveTurnId('');saveComposerDraft();state.active=thread;state.goalMode=false;renderModels();
   restoreComposerDraft(threadDraftKey(thread.id));rememberActiveThread(thread.id);
@@ -1198,12 +1199,36 @@ function syncTurnSnapshot(turn,threadId=state.active?.id){if(conversationLoad||!
 async function syncActiveThread(){if(!navigator.onLine||!state.connected||activeThreadSyncInFlight||conversationLoad||!state.active){scheduleActiveThreadSync();return}const generation=activeThreadSyncGeneration,threadId=state.active.id;activeThreadSyncInFlight=true;let nextDelay=ACTIVE_THREAD_SYNC_IDLE_MS;try{const turn=await latestThreadTurn(threadId,()=>navigator.onLine&&state.connected&&!conversationLoad&&generation===activeThreadSyncGeneration&&threadId===state.active?.id);if(generation!==activeThreadSyncGeneration||threadId!==state.active?.id)return;if(turn){syncUsageTurn(threadId,turn);runtimeProgress.confirmed(turn.id);const signature=JSON.stringify(turn);nextDelay=turn.status==='inProgress'?ACTIVE_THREAD_SYNC_ACTIVE_MS:ACTIVE_THREAD_SYNC_IDLE_MS;if(signature!==activeThreadSyncSignature){activeThreadSyncSignature=signature;syncTurnSnapshot(turn,threadId)}}}catch{}finally{activeThreadSyncInFlight=false;if(generation===activeThreadSyncGeneration&&threadId===state.active?.id)scheduleActiveThreadSync(nextDelay)}}
 function resizePrompt(){saveComposerDraft();if(!CSS.supports('field-sizing','content')){const e=$('#prompt');e.style.height='auto';e.style.height=Math.min(190,e.scrollHeight)+'px'}syncComposerSubmitState()}
 const conversationScroller = $('#conversation'), latestButton = $('#conversationLatest');
+const composerDock = $('.composer-dock'), expandMobileComposer = $('#expandMobileComposer');
+const narrowComposerLayout = matchMedia('(max-width:720px)');
 let followingConversation = true, conversationScrollFrame = 0;
+function setMobileComposerCollapsed(collapsed){
+  composerDock.classList.toggle('composer-collapsed',collapsed);
+  expandMobileComposer.hidden=!collapsed;
+}
 function updateConversationPosition(){
   followingConversation=conversationScroller.scrollHeight-conversationScroller.scrollTop-conversationScroller.clientHeight<80;
   latestButton.hidden=followingConversation||Boolean(conversationLoad&&!conversationLoad.cached);
 }
-conversationScroller.addEventListener('scroll',updateConversationPosition,{passive:true});
+conversationScroller.addEventListener('scroll',()=>{
+  const {scrollHeight, scrollTop, clientHeight} = conversationScroller;
+  updateConversationPosition();
+  if(followingConversation && !expandMobileComposer.hidden){
+    const restoreFocus = document.activeElement === expandMobileComposer;
+    setMobileComposerCollapsed(false);
+    if(restoreFocus)conversationScroller.focus({preventScroll:true});
+    scrollBottom(true);
+  }else if(narrowComposerLayout.matches && state.active && !conversationLoad &&
+    expandMobileComposer.hidden && !composerDock.contains(document.activeElement) &&
+    scrollHeight - scrollTop - clientHeight > composerDock.offsetHeight + 80){
+    setMobileComposerCollapsed(true);
+  }
+},{passive:true});
+expandMobileComposer.onclick=()=>{
+  setMobileComposerCollapsed(false);
+  $('#prompt').focus({preventScroll:true});
+};
+narrowComposerLayout.addEventListener('change',()=>setMobileComposerCollapsed(false));
 latestButton.onclick=()=>{
   // Keep keyboard users at the conversation without opening the phone keyboard.
   conversationScroller.focus({preventScroll:true});
@@ -1212,7 +1237,7 @@ latestButton.onclick=()=>{
 };
 function scrollBottom(force=false){
   if(conversationLoad)return;
-  if(force){followingConversation=true;latestButton.hidden=true;}
+  if(force){setMobileComposerCollapsed(false);followingConversation=true;latestButton.hidden=true;}
   if(conversationScrollFrame)return;
   conversationScrollFrame=requestAnimationFrame(()=>{
     conversationScrollFrame=0;
