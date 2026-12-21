@@ -916,6 +916,9 @@ a.turn-change-file:is(:hover,:focus-visible) .turn-change-path { text-decoration
 .theme-options input:checked~.theme-choice .theme-check { visibility:visible; }
 
 .remote-workspace .composer-dock { position:relative; }
+.composer-expand { margin-inline:auto; min-height:44px; }
+.composer-expand[hidden] { display:none; }
+.composer-dock.composer-collapsed > :is(.composer-workspace-bar, .composer, .conversation-usage) { display:none; }
 .conversation-latest { position:absolute; z-index:2; inset-inline-start:50%; inset-block-end:calc(100% + 4px); translate:-50% 0; display:flex; gap:5px; align-items:center; min-height:32px; padding:0 10px; border:1px solid var(--app-border-default); border-radius:20px; background:var(--app-main); color:var(--app-text); box-shadow:0 3px 12px #0002; font-size:12px; white-space:nowrap; }
 .conversation-latest[hidden] { display:none; }
 .conversation-latest:hover { background:var(--app-hover); }
