@@ -1,8 +1,10 @@
 // Browser-owned projects, pins and sidebar organization. Native thread data stays authoritative.
 export const absoluteProjectPath = path => typeof path === 'string' && /^(?:\/|[a-z]:[\\/]|\\\\)/i.test(path);
 
-export function createWorkspaceNavigation({ t, codexIcon, titleOf, shortPath, onOpen, onDelete, onAddProject, onSelectProject, onExpandProject, onMoreProjectChats, onRemoveProject, onPinsChange, menu }) {
+export function createWorkspaceNavigation({ t, codexIcon, titleOf, shortPath, onOpen, requestName, onRename, onArchive, onArchiveProject, toast, onDelete, onAddProject, onSelectProject, onExpandProject, onMoreProjectChats, onRemoveProject, onPinsChange, menu }) {
   const read = (key, fallback) => { try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; } };
+  const aliasesKey = 'codex-remote-web-project-aliases';
+  const aliases = new Map(Object.entries(read(aliasesKey, {})));
   const pinsKey = 'codex-remote-web-pins', sectionsKey = 'codex-remote-web-sections', projectsKey = 'codex-remote-web-projects', preferencesKey = 'codex-remote-web-sidebar';
   const saved = read(pinsKey, []), pins = new Set(Array.isArray(saved) ? saved.filter(id => typeof id === 'string') : []);
   const registered = read(projectsKey, []), projects = new Set(Array.isArray(registered) ? registered.filter(absoluteProjectPath) : []);
@@ -49,7 +51,23 @@ export function createWorkspaceNavigation({ t, codexIcon, titleOf, shortPath, on
       dot.className='thread-notification-dot';dot.dataset.pending=String(Boolean(pending));dot.title=label;dot.setAttribute('aria-hidden','true');row.append(dot);
       open.setAttribute('aria-label',`${titleOf(thread)} · ${label}`);
     }
-    row.append(open, pin, remove); return row;
+    const options = document.createElement('button');
+    options.type = 'button';
+    options.className = 'project-group-options thread-options';
+    options.setAttribute('aria-label', t('Chat options'));
+    options.setAttribute('aria-haspopup', 'menu');
+    options.setAttribute('aria-expanded', 'false');
+    options.innerHTML = codexIcon('ellipsis');
+    options.onclick = () => menu.open(options, [
+      { label: 'Copy thread ID', action: async () => {
+        try { await navigator.clipboard.writeText(thread.id); toast(t('Copied')); }
+        catch { toast(t('Copy failed')); }
+      }},
+      { label: 'Rename', action: () => onRename(thread) },
+      { label: 'Archive', action: () => onArchive(thread) },
+      { label: pins.has(thread.id) ? 'Unpin chat' : 'Pin chat', icon: 'pin', action: () => pin.click() },
+    ]);
+    row.append(open, pin, options, remove); return row;
   }
   function organize(anchor) {
     const change = (key, value) => { if (key === 'grouping') grouping = value; else sort = value; savePreferences(); render(snapshot); document.querySelector('#projectsOptions')?.focus(); };
@@ -66,11 +84,22 @@ export function createWorkspaceNavigation({ t, codexIcon, titleOf, shortPath, on
     const summary = document.createElement('summary'), name = document.createElement('span');
     summary.innerHTML = `<span class="project-folder-icon" aria-hidden="true">${codexIcon('folder','folder-closed')}${codexIcon('folderOpen','folder-open')}</span>`;
     name.className = 'project-label'; name.textContent = cwd === snapshot.home ? t('Home') : cwd.split(/[/\\]/).filter(Boolean).at(-1) || cwd;
+    if (aliases.has(cwd)) name.textContent = aliases.get(cwd);
     summary.title = cwd; summary.append(name);
     summary.addEventListener('click', () => { if (!project.open) onExpandProject(cwd); });
     const status = document.createElement('span'); status.className = `project-connection-dot${snapshot.connected ? ' connected' : ''}`; status.setAttribute('aria-label', t(snapshot.connected ? 'Codex connected' : 'Connecting'));
     const options = document.createElement('button'); options.type = 'button'; options.className = 'project-group-options'; options.title = t('Project options'); options.setAttribute('aria-label', t('Project options')); options.setAttribute('aria-haspopup', 'menu'); options.setAttribute('aria-expanded', 'false'); options.innerHTML = codexIcon('ellipsis');
-    options.onclick = event => { event.preventDefault(); event.stopPropagation(); menu.open(options, [{ label: 'Remove project', icon: 'x', action: () => onRemoveProject(cwd) }]); };
+    options.onclick = event => { event.preventDefault(); event.stopPropagation(); menu.open(options, [
+      { label: 'Rename project', action: async () => {
+        const alias = await requestName(t('Rename project'), name.textContent);
+        if (!alias) return;
+        aliases.set(cwd, alias);
+        localStorage.setItem(aliasesKey, JSON.stringify(Object.fromEntries(aliases)));
+        render(snapshot);
+      }},
+      { label: 'New chat in project', icon: 'plus', action: () => onSelectProject(cwd) },
+      { label: 'Archive project chats', action: () => onArchiveProject(cwd) },
+      { label: 'Remove project', icon: 'x', action: () => onRemoveProject(cwd) }]); };
     summary.append(status, options); project.append(summary);
     if (!items.length) {
       const start = document.createElement('button'); start.type = 'button'; start.className = 'project-new-chat'; start.textContent = t('New chat'); start.onclick = () => onSelectProject(cwd); project.append(start);
@@ -97,7 +126,7 @@ export function createWorkspaceNavigation({ t, codexIcon, titleOf, shortPath, on
     if (!pinnedThreads.length) { const empty = document.createElement('p'); empty.className = 'workspace-list-hint'; empty.textContent = t('Pin a chat to keep it here.'); pinned.append(empty); }
     const projectSection = disclosure('Projects', 'projects'); projectSection.dataset.grouping = grouping;
     const actions = document.createElement('span'); actions.className = 'project-section-actions';
-    for (const [id, label, icon, action] of [['projectsOptions','Project options','ellipsis',organize], ['projectButton','Add project','plus',onAddProject]]) {
+    for (const [id, label, icon, action] of [['projectsOptions','Organize sidebar','sort',organize], ['projectButton','Add project','plus',onAddProject]]) {
       const button = document.createElement('button'); button.id = id; button.type = 'button'; button.title = t(label); button.setAttribute('aria-label', t(label)); button.innerHTML = codexIcon(icon);
       if (id === 'projectsOptions') { button.setAttribute('aria-haspopup', 'menu'); button.setAttribute('aria-expanded', 'false'); }
       button.onclick = event => { event.preventDefault(); event.stopPropagation(); action(button); }; actions.append(button);
@@ -121,6 +150,11 @@ export function createWorkspaceNavigation({ t, codexIcon, titleOf, shortPath, on
     render,
     pinnedIds: () => [...pins],
     isPinned: id => pins.has(id),
+    unpin: id => {
+      if (!pins.delete(id)) return;
+      localStorage.setItem(pinsKey, JSON.stringify([...pins]));
+      onPinsChange?.();
+    },
     toggleNotifications(){notificationSort=!notificationSort;savePreferences();syncNotificationButton();if(snapshot)render(snapshot);},
     notify(threadId){if(threadId&&threadId!==snapshot?.activeId){unread.set(threadId,Date.now());if(unread.size>500)unread.delete(unread.keys().next().value);}if(snapshot)render(snapshot);},
     registerProject(cwd, explicit = false) { if (!absoluteProjectPath(cwd) || (removed.has(cwd) && !explicit) || (projects.has(cwd) && !removed.has(cwd))) return; removed.delete(cwd); projects.add(cwd); saveProjects(); if (snapshot) render(snapshot); },

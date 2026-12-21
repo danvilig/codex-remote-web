@@ -34,6 +34,14 @@ test("prefers retaining pinned entries and clears stream updates with history", 
   expect(cache.get("new")).toBeNull();
 });
 
+test("updates a cached summary without discarding conversation history", () => {
+  const cache = createConversationCache();
+  cache.set({ ...thread("pinned"), name: "Old name" });
+  cache.updateSummary("pinned", { name: "New name" });
+  expect(cache.summary("pinned")).toMatchObject({ id: "pinned", name: "New name" });
+  expect(cache.get("pinned").thread.turns).toMatchObject([turn("First")]);
+});
+
 test("retains progress from repeated polls when a thread has no delta notifications", () => {
   const cache = createConversationCache();
   cache.set(thread("a"));

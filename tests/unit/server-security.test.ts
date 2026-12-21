@@ -14,7 +14,7 @@ describe("WebUI server security boundary", () => {
     expect(fixedPasswordOriginAllowed({ hostHeader: "workspace.fixture.example", origin, fetchSite: "cross-site", method: "GET", pathname: "/api/config" }, origin)).toBe(false);
   });
   test("allows only the RPC methods used by the browser client", () => {
-    for (const method of ["model/list", "permissionProfile/list", "account/logout", "thread/list", "thread/read", "thread/delete", "thread/unarchive", "thread/resume", "thread/turns/list", "host/thread/live", "host/requests/list", "thread/start", "turn/start", "turn/steer", "turn/interrupt"]) {
+    for (const method of ["model/list", "permissionProfile/list", "account/logout", "thread/list", "thread/read", "thread/delete", "thread/archive", "thread/name/set", "thread/unarchive", "thread/resume", "thread/turns/list", "host/thread/live", "host/requests/list", "thread/start", "turn/start", "turn/steer", "turn/interrupt"]) {
       expect(isAllowedBrowserRpcMethod(method)).toBe(true);
     }
     for (const method of ["fs/readFile", "fs/writeFile", "fs/remove", "fs/copy", "config/read", "account/read", "skills/list"]) {

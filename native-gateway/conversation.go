@@ -19,6 +19,7 @@ import (
 var browserConversationMethods = map[string]bool{
 	"model/list": true, "permissionProfile/list": true, "account/logout": true,
 	"thread/list": true, "thread/read": true, "thread/delete": true, "thread/unarchive": true,
+	"thread/archive": true, "thread/name/set": true,
 	"thread/resume": true, "thread/turns/list": true, "thread/start": true,
 	"turn/start": true, "turn/steer": true, "turn/interrupt": true,
 }

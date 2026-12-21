@@ -111,6 +111,19 @@ export function createConversationCache({ maxEntries = 24, maxSize = 8 * 1024 * 
       const { turns, ...summary } = history;
       return summary;
     },
+    updateSummary(id, patch) {
+      const entry = entries.get(id);
+      if (!entry?.history) return;
+      const history = { ...entry.history, ...patch };
+      const json = conversationCacheSnapshot(history);
+      if (!json) return;
+      const updated = JSON.parse(json);
+      size += json.length - entry.historySize;
+      entry.size += json.length - entry.historySize;
+      entry.historySize = json.length;
+      entry.history = updated;
+      trim(id);
+    },
     setPins(ids) { pins = new Set(ids); },
     set(thread) {
       const entry = ensure(thread.id);
