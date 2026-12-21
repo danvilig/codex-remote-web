@@ -1,0 +1,386 @@
+name: CRW 36 independent same-window AppKit WKWebView control
+on:
+  push:
+    branches: ['codex/crw36-xcode27-appkit-wk-control']
+permissions: {}
+jobs:
+  appkit-wk:
+    if: >-
+      github.repository == 'danvilig/codex-remote-web' &&
+      github.ref == 'refs/heads/codex/crw36-xcode27-appkit-wk-control' &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      github.run_attempt == '1'
+    runs-on: xcode-27
+    timeout-minutes: 6
+    steps:
+      - name: Compare AppKit and WKWebView in one externally captured image
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          printf 'ImageOS=%s ImageVersion=%s\n' "$(printenv ImageOS || true)" "$(printenv ImageVersion || true)"
+          test "$(uname -m)" = arm64
+          test "$(printenv RUNNER_ENVIRONMENT)" = github-hosted
+          case "$(sw_vers -productVersion)" in 27.*) ;; *) exit 30 ;; esac
+          d="$(mktemp -d "$RUNNER_TEMP/appkit-sck.XXXXXXXX")"
+          trap 'rm -rf "$d"' EXIT
+          cat >"$d/fixture.swift" <<'SWIFT'
+          import AppKit
+          import CoreGraphics
+          import Darwin
+          import Foundation
+          import ScreenCaptureKit
+          import WebKit
+          
+          private let palette = [[245,20,22], [18,230,36], [24,40,245], [243,221,22]]
+          
+          private final class MarkerView: NSView {
+              override var isFlipped: Bool { true }
+              override func draw(_ dirty: NSRect) {
+                  let w = bounds.width / 2, h = bounds.height / 2
+                  for (i, rgb) in palette.enumerated() {
+                      NSColor(srgbRed: CGFloat(rgb[0])/255, green: CGFloat(rgb[1])/255,
+                              blue: CGFloat(rgb[2])/255, alpha: 1).setFill()
+                      NSBezierPath(rect: NSRect(x: CGFloat(i%2)*w, y: CGFloat(i/2)*h,
+                                                width: w, height: h)).fill()
+                  }
+              }
+          }
+          
+          private func scalar(_ line: String) {
+              FileHandle.standardOutput.write(Data((line + "\n").utf8))
+          }
+          
+          private func finish(_ stage: String, _ code: Int32, _ error: (any Error)? = nil) -> Never {
+              if let error {
+                  let e = error as NSError
+                  let domain = e.domain.range(of: #"^[A-Za-z0-9._-]{1,100}$"#,
+                                              options: .regularExpression) == nil ? "redacted" : e.domain
+                  scalar("APPKIT_SCK_RESULT=\(stage) domain=\(domain) code=\(e.code)")
+              } else {
+                  scalar("APPKIT_SCK_RESULT=\(stage)")
+              }
+              exit(code)
+          }
+          
+          private enum MarkerResult { case match, webMismatch, appKitMismatch, invalidImage }
+          
+          private func markerResult(_ image: CGImage) -> MarkerResult {
+              let w = image.width, h = image.height
+              guard w == 640, h == 480,
+                    let space = CGColorSpace(name: CGColorSpace.sRGB),
+                    let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+                      bytesPerRow: w*4, space: space, bitmapInfo:
+                      CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
+                    let data = ctx.data?.assumingMemoryBound(to: UInt8.self)
+              else { return .invalidImage }
+              ctx.setBlendMode(.copy)
+              ctx.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h)))
+              func matches(_ order: [Int], web: Bool) -> Bool {
+                  for i in 0..<4 {
+                      let rgb = palette[order[i]], x0 = (web ? 50 : 0) + (i%2 == 0 ? 12 : 37), y0 = (i/2 == 0 ? 25 : 75)
+                      var hits = 0
+                      for dy in [-4,0,4] {
+                          for dx in [-4,0,4] {
+                              let n = ((y0+dy)*h/100*w + (x0+dx)*w/100)*4
+                              if data[n+3] >= 245 && (0..<3).allSatisfy({ abs(Int(data[n+$0])-rgb[$0]) <= 40 }) {
+                                  hits += 1
+                              }
+                          }
+                      }
+                      if hits < 8 { return false }
+                  }
+                  return true
+              }
+              // Pick a row orientation using the AppKit control; WebKit must match the same orientation.
+              let topDown = [0,1,2,3], bottomUp = [2,3,0,1]
+              guard let order = [topDown, bottomUp].first(where: { matches($0, web: false) })
+              else { return .appKitMismatch }
+              return matches(order, web: true) ? .match : .webMismatch
+          }
+          
+          private let html = #"""
+          <!doctype html>
+          <meta charset="utf-8">
+          <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+          <style>
+          * { box-sizing: border-box; }
+          html,body { margin:0; overflow:hidden; }
+          #marker { position:absolute; inset:0; display:grid; grid-template-columns:1fr 1fr; grid-template-rows:1fr 1fr; }
+          #c0 { background:rgb(245,20,22); } #c1 { background:rgb(18,230,36); }
+          #c2 { background:rgb(24,40,245); } #c3 { background:rgb(243,221,22); }
+          </style>
+          <div id="marker"><div id="c0"></div><div id="c1"></div><div id="c2"></div><div id="c3"></div></div>
+          <script>
+          requestAnimationFrame(() => requestAnimationFrame(() => {
+            document.getElementById("marker").dataset.frameOpportunities = "2";
+          }));
+          </script>
+          """#
+          
+          private let verifyDOM = #"""
+          (() => {
+            const root = document.getElementById("marker");
+            const w = document.documentElement.clientWidth, h = document.documentElement.clientHeight;
+            if (document.readyState !== "complete" || !root || root.dataset.frameOpportunities !== "2" || w < 200 || h < 300) return false;
+            const expected = ["rgb(245,20,22)", "rgb(18,230,36)", "rgb(24,40,245)", "rgb(243,221,22)"];
+            const near = (a,b) => Math.abs(a-b) < 1;
+            return expected.every((color,i) => {
+              const marker = document.getElementById("c" + i);
+              if (!marker || marker.parentElement !== root) return false;
+              const box = marker.getBoundingClientRect(), style = getComputedStyle(marker);
+              return near(box.x, i % 2 * w / 2) && near(box.y, Math.floor(i / 2) * h / 2) &&
+                near(box.width, w / 2) && near(box.height, h / 2) &&
+                style.display !== "none" && style.visibility === "visible" && style.opacity === "1" &&
+                style.backgroundColor.replace(/\s+/g, "") === color;
+            });
+          })()
+          """#
+          
+          @MainActor
+          private final class Owner: NSObject, NSApplicationDelegate, WKNavigationDelegate {
+              private var window: NSWindow?
+              private var web: WKWebView?
+              private var ready = false
+          
+              func applicationDidFinishLaunching(_ notification: Notification) {
+                  let rect = NSRect(x: 0, y: 0, width: 640, height: 480)
+                  let owned = NSWindow(contentRect: rect, styleMask: [.titled, .closable],
+                                       backing: .buffered, defer: false)
+                  owned.title = "Synthetic paired AppKit WKWebView marker"
+                  owned.hasShadow = false
+                  owned.isOpaque = true
+                  let content = NSView(frame: rect)
+                  content.addSubview(MarkerView(frame: NSRect(x: 0, y: 0, width: 320, height: 480)))
+                  let conf = WKWebViewConfiguration()
+                  conf.websiteDataStore = .nonPersistent()
+                  let page = WKWebView(frame: NSRect(x: 320, y: 0, width: 320, height: 480), configuration: conf)
+                  page.navigationDelegate = self
+                  content.addSubview(page)
+                  owned.contentView = content
+                  window = owned
+                  web = page
+                  owned.center()
+                  owned.makeKeyAndOrderFront(nil)
+                  NSApplication.shared.activate()
+                  owned.displayIfNeeded()
+                  scalar("OWNER_STAGE=WEB_LOCAL_LOAD")
+                  page.loadHTMLString(html, baseURL: nil)
+              }
+          
+              func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                  guard webView === web && !ready else { return }
+                  scalar("OWNER_STAGE=WEB_DOM_CHECK")
+                  Task { await checkDOM(webView) }
+              }
+          
+              private func checkDOM(_ page: WKWebView) async {
+                  do {
+                      for _ in 0..<30 {
+                          let result = try await page.evaluateJavaScript(verifyDOM)
+                          if (result as? Bool) == true {
+                              guard let number = window?.windowNumber, let id = CGWindowID(exactly: number), id > 1
+                              else { ownerFail("NO_WINDOW_ID") }
+                              ready = true
+                              scalar("OWNER_STAGE=WEB_DOM_READY_2RAF")
+                              scalar("READY \(getpid()) \(id) WEB_DOM_OK")
+                              return
+                          }
+                          try await Task.sleep(nanoseconds: 100_000_000)
+                      }
+                      ownerFail("WEB_DOM_TIMEOUT")
+                  } catch { ownerFail("WEB_DOM_SCRIPT", error) }
+              }
+          
+              func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
+                  ownerFail("WEB_NAV_PROVISIONAL", error)
+              }
+              func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
+                  ownerFail("WEB_NAV_COMMITTED", error)
+              }
+              func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+                  ownerFail("WEB_CONTENT_TERMINATED")
+              }
+          
+              private func ownerFail(_ stage: String, _ error: (any Error)? = nil) -> Never {
+                  if let error {
+                      let e = error as NSError
+                      let domain = e.domain.range(of: #"^[A-Za-z0-9._-]{1,100}$"#,
+                                                  options: .regularExpression) == nil ? "redacted" : e.domain
+                      scalar("OWNER_ERROR=\(stage) domain=\(domain) code=\(e.code)")
+                  } else {
+                      scalar("OWNER_ERROR=\(stage)")
+                  }
+                  exit(42)
+              }
+          }
+          
+          @MainActor
+          private final class Capture: NSObject, NSApplicationDelegate {
+              let pid: pid_t
+              let id: CGWindowID
+              init(pid: pid_t, id: CGWindowID) {
+                  self.pid = pid
+                  self.id = id
+                  super.init()
+              }
+              func applicationDidFinishLaunching(_ notification: Notification) {
+                  scalar("APPKIT_SCK_STAGE=BOOTSTRAP_READY")
+                  Task {
+                      await probe()
+                  }
+              }
+              private func probe() async {
+                  scalar("APPKIT_SCK_STAGE=PERMISSION_CHECK")
+                  guard CGPreflightScreenCaptureAccess() else { finish("UNMEASURED_PERMISSION", 21) }
+                  scalar("APPKIT_SCK_STAGE=WINDOW_QUERY")
+                  var match: SCWindow?
+                  do {
+                      for _ in 0..<10 {
+                          try await Task.sleep(nanoseconds: 200_000_000)
+                          let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                          let same = content.windows.filter { $0.windowID == id &&
+                              $0.owningApplication?.processID == pid }
+                          if same.count == 1 { match = same[0]; break }
+                      }
+                  } catch { finish("UNMEASURED_WINDOW_QUERY", 22, error) }
+                  guard let match else { finish("UNMEASURED_OWNED_WINDOW", 23) }
+                  scalar("APPKIT_SCK_STAGE=CAPTURE_IMAGE")
+                  let config = SCStreamConfiguration()
+                  config.width = 640
+                  config.height = 480
+                  config.showsCursor = false
+                  config.ignoreShadowsSingleWindow = true
+                  do {
+                      let image = try await SCScreenshotManager.captureImage(
+                          contentFilter: SCContentFilter(desktopIndependentWindow: match),
+                          configuration: config)
+                      switch markerResult(image) {
+                      case .match: finish("APPKIT_AND_WEB_PASS", 0)
+                      case .webMismatch: finish("APPKIT_PASS_WEB_MARKER_MISMATCH", 24)
+                      case .appKitMismatch: finish("UNMEASURED_APPKIT_CONTROL", 41)
+                      case .invalidImage: finish("UNMEASURED_IMAGE_SHAPE", 26)
+                      }
+                  } catch { finish("UNMEASURED_CAPTURE_ERROR", 25, error) }
+              }
+          }
+          
+          @main
+          private enum Main {
+              @MainActor static func main() {
+                  let args = Array(CommandLine.arguments.dropFirst())
+                  if args == ["owner"] {
+                      let app = NSApplication.shared
+                      let owner = Owner()
+                      guard app.setActivationPolicy(.regular) else { exit(27) }
+                      app.delegate = owner
+                      withExtendedLifetime(owner) { app.run() }
+                      exit(29)
+                  }
+                  guard args.count == 3, args[0] == "capture",
+                        let pid = pid_t(args[1]), pid > 1, pid != getpid(),
+                        let id = CGWindowID(args[2]), id > 1 else {
+                      finish("UNMEASURED_BAD_RECEIPT", 28)
+                  }
+                  scalar("APPKIT_SCK_STAGE=BOOTSTRAP_START")
+                  let app = NSApplication.shared
+                  let capture = Capture(pid: pid, id: id)
+                  guard app.setActivationPolicy(.accessory) else { finish("UNMEASURED_CAPTURE_BOOTSTRAP", 39) }
+                  app.delegate = capture
+                  withExtendedLifetime(capture) { app.run() }
+                  finish("UNMEASURED_CAPTURE_LOOP_EXIT", 40)
+              }
+          }
+          SWIFT
+          unset DEVELOPER_DIR SDKROOT TOOLCHAINS MACOSX_DEPLOYMENT_TARGET
+          xcode-select -p
+          xcodebuild -version
+          xcrun swiftc --version
+          xcrun --sdk macosx --show-sdk-version
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          printf 'MACOS_SDK_PATH=%s\n' "$sdk"
+          xcrun swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos14.0 \
+            -sdk "$sdk" "$d/fixture.swift" -o "$d/fixture"
+          xcrun vtool -show-build "$d/fixture"
+          python3 - "$d/fixture" <<'PY'
+          import os, re, select, subprocess, sys, time
+          
+          fixture = sys.argv[1]
+          
+          def owner_ready(proc):
+              deadline, buf, total = time.monotonic() + 18, b"", 0
+              fd = proc.stdout.fileno()
+              stages = []
+              while total <= 2048:
+                  if b"\n" not in buf:
+                      wait = deadline - time.monotonic()
+                      if wait <= 0 or not select.select([fd], [], [], wait)[0]:
+                          return None, "UNMEASURED_OWNER_TIMEOUT", 33
+                      chunk = os.read(fd, 256)
+                      if not chunk:
+                          return None, "UNMEASURED_OWNER_EXIT", 34
+                      total += len(chunk)
+                      if total > 2048:
+                          break
+                      buf += chunk
+                      continue
+                  line, buf = buf.split(b"\n", 1)
+                  stage = re.fullmatch(rb"OWNER_STAGE=WEB_(LOCAL_LOAD|DOM_CHECK|DOM_READY_2RAF)", line)
+                  error = re.fullmatch(rb"OWNER_ERROR=(NO_WINDOW_ID|WEB_DOM_TIMEOUT|WEB_DOM_SCRIPT|WEB_NAV_PROVISIONAL|WEB_NAV_COMMITTED|WEB_CONTENT_TERMINATED)( domain=[A-Za-z0-9._-]{1,100} code=-?[0-9]{1,15})?", line)
+                  if stage or error:
+                      print(line.decode("ascii"), flush=True)
+                      if stage:
+                          stages.append(stage[1])
+                      continue
+                  row = re.fullmatch(rb"READY ([1-9][0-9]{0,9}) ([1-9][0-9]{0,9}) WEB_DOM_OK", line)
+                  if stages != [b'LOCAL_LOAD', b'DOM_CHECK', b'DOM_READY_2RAF'] or not row or int(row[1]) != proc.pid or not 1 < int(row[2]) <= 0xffffffff:
+                      break
+                  return row[2].decode("ascii"), "OWNER_WEB_DOM_READY", 0
+              return None, "UNMEASURED_OWNER_RECEIPT", 35
+          
+          def run():
+              print("OWNER_TOOLCHAIN=default CAPTURE_TOOLCHAIN=default", flush=True)
+              try:
+                  proc = subprocess.Popen([fixture, "owner"], stdin=subprocess.DEVNULL,
+                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+              except OSError:
+                  print("PROBE_RESULT=UNMEASURED_OWNER_START", flush=True)
+                  return 32
+              try:
+                  window, status, rc = owner_ready(proc)
+                  print(f"PROBE_RESULT={status}", flush=True)
+                  if rc:
+                      return rc
+                  if proc.poll() is not None:
+                      print(f"PROBE_RESULT=UNMEASURED_OWNER_EXIT rc={proc.returncode}", flush=True)
+                      return 34
+                  try:
+                      measured = subprocess.run(
+                          [fixture, "capture", str(proc.pid), window],
+                          stdin=subprocess.DEVNULL, timeout=30, check=False)
+                  except subprocess.TimeoutExpired:
+                      print("PROBE_RESULT=UNMEASURED_CAPTURE_TIMEOUT", flush=True)
+                      return 36
+                  except OSError:
+                      print("PROBE_RESULT=UNMEASURED_CAPTURE_START", flush=True)
+                      return 37
+                  if proc.poll() is not None:
+                      print(f"PROBE_RESULT=UNMEASURED_OWNER_EXIT_DURING_CAPTURE rc={proc.returncode}", flush=True)
+                      return 38
+                  print(f"PROBE_RESULT=CAPTURE_RETURN rc={measured.returncode}", flush=True)
+                  return measured.returncode
+              finally:
+                  proc.stdout.close()
+                  if proc.poll() is None:
+                      try:
+                          proc.terminate()
+                          proc.wait(timeout=2)
+                      except ProcessLookupError:
+                          pass
+                      except subprocess.TimeoutExpired:
+                          proc.kill()
+                  proc.wait()
+          
+          sys.exit(run())
+          PY

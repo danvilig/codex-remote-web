@@ -1,0 +1,355 @@
+name: CRW 36 AppKit startup direct versus LaunchServices
+on:
+  push:
+    branches: ['codex/crw36-xcode27-appkit-launch-ab']
+permissions: {}
+jobs:
+  appkit-launch-ab:
+    if: >-
+      github.repository == 'danvilig/codex-remote-web' &&
+      github.ref == 'refs/heads/codex/crw36-xcode27-appkit-launch-ab' &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      github.run_attempt == '1'
+    runs-on: xcode-27
+    timeout-minutes: 5
+    steps:
+      - name: Compare same-bundle AppKit startup paths using metadata only
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          sw_vers
+          uname -m
+          printf 'ImageOS=%s ImageVersion=%s\n' "$(printenv ImageOS || true)" "$(printenv ImageVersion || true)"
+          test "$(uname -m)" = arm64
+          test "$(printenv RUNNER_ENVIRONMENT)" = github-hosted
+          case "$(sw_vers -productVersion)" in 27.*) ;; *) exit 30 ;; esac
+          d="$(mktemp -d "$RUNNER_TEMP/appkit-launch-ab.XXXXXXXX")"
+          trap 'rm -rf "$d"' EXIT
+          cat >"$d/fixture.swift" <<'SWIFT'
+          import AppKit
+          import CoreGraphics
+          import Darwin
+          import Foundation
+
+          private let bundleID = "io.github.danvilig.crw36-ci-appkit-launch-ab"
+          private let buildID = "APPKIT_LAUNCH_AB_V1"
+          private var rec: FileHandle?
+          private func emit(_ line: String) { rec?.write(Data((line+"\n").utf8)) }
+
+          @MainActor private final class Owner: NSObject, NSApplicationDelegate {
+              private var window: NSWindow?
+              func applicationWillFinishLaunching(_ notification: Notification) { emit("STAGE WILL_FINISH") }
+              func applicationDidFinishLaunching(_ notification: Notification) {
+                  emit("STAGE DID_FINISH")
+                  let w = NSWindow(contentRect: CGRect(x:0,y:0,width:450,height:300),
+                                   styleMask:[.titled,.closable],backing:.buffered,defer:false)
+                  w.title = "Synthetic AppKit startup control"
+                  w.hasShadow = false
+                  w.contentView = NSTextField(labelWithString:"Synthetic AppKit-only window")
+                  w.center()
+                  window = w
+                  emit("STAGE WINDOW_CREATED")
+                  w.makeKeyAndOrderFront(nil)
+                  // The application does not request focus. This is just ordinary window ordering.
+                  emit("STAGE WINDOW_ORDERED")
+                  var attempts = 0
+                  Timer.scheduledTimer(withTimeInterval:0.10,repeats:true) { [weak self] timer in
+                      MainActor.assumeIsolated {
+                          attempts += 1
+                          if let w = self?.window, w.isVisible, let wid = UInt32(exactly:w.windowNumber), wid > 1 {
+                              emit("WINDOW \(wid)")
+                              timer.invalidate()
+                              DispatchQueue.main.asyncAfter(deadline:.now()+3.2) {
+                                  emit("STAGE SELF_TERMINATE")
+                                  NSApplication.shared.terminate(nil)
+                              }
+                          } else if attempts >= 16 {
+                              emit("STAGE WINDOW_NOT_VISIBLE")
+                              timer.invalidate()
+                              NSApplication.shared.terminate(nil)
+                          }
+                      }
+                  }
+              }
+              func applicationWillTerminate(_ notification: Notification) { emit("STAGE WILL_TERMINATE") }
+          }
+
+          private func exactProcess(_ pid: pid_t, _ expected: String) -> Bool {
+              var bytes = [CChar](repeating:0,count:4096)
+              guard proc_pidpath(pid,&bytes,UInt32(bytes.count)) > 0 else { return false }
+              let found = URL(fileURLWithPath:String(cString:bytes)).resolvingSymlinksInPath()
+              return found.path == URL(fileURLWithPath:expected).resolvingSymlinksInPath().path
+          }
+
+          @MainActor private func observe(_ pid: pid_t, _ wid: UInt32, _ exe: String) -> Never {
+              guard exactProcess(pid,exe) else { print("OBSERVE_IDENTITY=UNVERIFIED"); exit(51) }
+              let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+              let registration = NSRunningApplication(processIdentifier:pid)?.bundleIdentifier == bundleID
+              if wid == 0 {
+                  print("OBSERVE_IDENTITY=VERIFIED frontmost=\(front) ls_bundle_registered=\(registration)")
+                  exit(0)
+              }
+              guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],
+                  kCGNullWindowID) as? [[String:Any]] else { print("OBSERVE_METADATA=UNAVAILABLE"); exit(52) }
+              let index = rows.firstIndex { row in
+                  (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value == wid &&
+                  (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid
+              }
+              guard let index, let value=rows[index][kCGWindowBounds as String] as? NSDictionary,
+                    let bounds=CGRect(dictionaryRepresentation:value as CFDictionary), !bounds.isEmpty else {
+                  print("OBSERVE_IDENTITY=VERIFIED mapped=false frontmost=\(front) ls_bundle_registered=\(registration)")
+                  exit(0)
+              }
+              var overlaps=0
+              for row in rows.prefix(index) {
+                  guard let value=row[kCGWindowBounds as String] as? NSDictionary,
+                        let other=CGRect(dictionaryRepresentation:value as CFDictionary),
+                        (row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0 else { continue }
+                  let hit = bounds.intersection(other)
+                  if hit.width > 0 && hit.height > 0 { overlaps += 1 }
+              }
+              print("OBSERVE_IDENTITY=VERIFIED mapped=true frontmost=\(front) topmost_over_own_window=\(overlaps == 0) overlaps=\(overlaps) ls_bundle_registered=\(registration)")
+              exit(0)
+          }
+
+          @main private enum Main {
+              @MainActor static func main() {
+                  let a=Array(CommandLine.arguments.dropFirst())
+                  if a.count == 4, a[0]=="observe", let pid=pid_t(a[1]), pid>1, let wid=UInt32(a[2]) {
+                      observe(pid,wid,a[3])
+                  }
+                  if a.count == 3, a[0]=="terminate-exact", let pid=pid_t(a[1]), pid>1,
+                     exactProcess(pid,a[2]) {
+                      print("CLEANUP_EXACT_IDENTITY=VERIFIED")
+                      exit(kill(pid,SIGTERM)==0 ? 0 : 54)
+                  }
+                  guard a.count==2,a[0]=="owner" else { exit(26) }
+                  let expected=URL(fileURLWithPath:a[1],isDirectory:true).resolvingSymlinksInPath()
+                  let f=expected.appendingPathComponent("receipt.log")
+                  guard let h=try? FileHandle(forWritingTo:f) else {
+                      FileHandle.standardError.write(Data("OWNER_STDERR=RECEIPT_OPEN\n".utf8));exit(25)
+                  }
+                  rec=h
+                  guard Bundle.main.bundleIdentifier==bundleID else { emit("DECLARED_EXIT BUNDLE_ID_MISMATCH 27");exit(27) }
+                  emit("OWNER \(getpid()) \(buildID)")
+                  let current=URL(fileURLWithPath:FileManager.default.currentDirectoryPath,isDirectory:true).resolvingSymlinksInPath()
+                  let env=ProcessInfo.processInfo.environment
+                  let flags=["CI","GITHUB_ACTIONS","TERM","XPC_SERVICE_NAME"].map { env[$0]==nil ? "0" : "1" }.joined()
+                  emit("CONTEXT initial_cwd_matches=\(current.path==expected.path) env_CI_GH_TERM_XPC=\(flags)")
+                  guard FileManager.default.changeCurrentDirectoryPath(expected.path) else {
+                      emit("DECLARED_EXIT CWD_CHANGE_FAILED 28"); exit(28)
+                  }
+                  emit("STAGE CWD_NORMALIZED")
+                  emit("STAGE APP_SHARED_BEFORE")
+                  let app=NSApplication.shared
+                  emit("STAGE APP_SHARED_AFTER")
+                  emit("POLICY BEFORE \(app.activationPolicy().rawValue)")
+                  if app.activationPolicy() == .regular {
+                      emit("POLICY SET SKIPPED_ALREADY_REGULAR")
+                  } else {
+                      let accepted=app.setActivationPolicy(.regular)
+                      emit("POLICY SET \(accepted ? "TRUE" : "FALSE")")
+                  }
+                  emit("POLICY AFTER \(app.activationPolicy().rawValue)")
+                  guard app.activationPolicy() == .regular else { emit("DECLARED_EXIT POLICY_NOT_REGULAR 29");exit(29) }
+                  let owner=Owner()
+                  app.delegate=owner
+                  emit("STAGE DELEGATE_INSTALLED")
+                  emit("STAGE RUN_ENTER")
+                  DispatchQueue.main.asyncAfter(deadline:.now()+9) {
+                      emit("STAGE OWNER_LIFETIME_LIMIT")
+                      NSApplication.shared.terminate(nil)
+                  }
+                  withExtendedLifetime(owner) { app.run() }
+                  emit("STAGE RUN_RETURN")
+                  emit("DECLARED_EXIT RUN_RETURNED 30")
+                  exit(30)
+              }
+          }
+          SWIFT
+          unset DEVELOPER_DIR SDKROOT TOOLCHAINS MACOSX_DEPLOYMENT_TARGET
+          xcode-select -p
+          xcodebuild -version
+          xcrun swiftc --version
+          xcrun --sdk macosx --show-sdk-version
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          xcrun swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos14.0 -sdk "$sdk" "$d/fixture.swift" -o "$d/observer"
+          app="$d/FixtureOwner.app"
+          mkdir -p "$app/Contents/MacOS" "$d/work"
+          cp "$d/observer" "$app/Contents/MacOS/FixtureOwner"
+          cat >"$app/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleIdentifier</key><string>io.github.danvilig.crw36-ci-appkit-launch-ab</string>
+            <key>CFBundleName</key><string>CRW36 Synthetic AppKit A-B</string>
+            <key>CFBundleExecutable</key><string>FixtureOwner</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleShortVersionString</key><string>1.0</string>
+            <key>CFBundleVersion</key><string>1</string>
+            <key>LSMinimumSystemVersion</key><string>14.0</string>
+            <key>LSUIElement</key><false/>
+          </dict>
+          </plist>
+          PLIST
+          /usr/bin/plutil -lint "$app/Contents/Info.plist"
+          /usr/bin/codesign --force --sign - --timestamp=none "$app"
+          /usr/bin/codesign --verify --strict "$app"
+          xcrun vtool -show-build "$app/Contents/MacOS/FixtureOwner"
+          sha="$(/usr/bin/shasum -a 256 "$app/Contents/MacOS/FixtureOwner" | cut -d' ' -f1)"
+          printf 'OWNER_SIGNED_SHA256=%s\n' "$sha"
+          # Resolve work path once; direct shell launch and open request originate from here.
+          work="$(cd "$d/work" && pwd -P)"
+          python3 - "$d/observer" "$app" "$work" <<'PY'
+          import os,re,subprocess,sys,time
+          from pathlib import Path
+
+          observer, bundle, work=sys.argv[1:4]
+          work=Path(work)
+          binpath=str(Path(bundle)/"Contents/MacOS/FixtureOwner")
+          stages="CWD_NORMALIZED APP_SHARED_BEFORE APP_SHARED_AFTER DELEGATE_INSTALLED RUN_ENTER WILL_FINISH DID_FINISH WINDOW_CREATED WINDOW_ORDERED WINDOW_NOT_VISIBLE SELF_TERMINATE OWNER_LIFETIME_LIMIT WILL_TERMINATE RUN_RETURN".replace(" ","|")
+          line_re=re.compile(r"(?:OWNER [1-9][0-9]{0,9} APPKIT_LAUNCH_AB_V1|CONTEXT initial_cwd_matches=(?:true|false) env_CI_GH_TERM_XPC=[01]{4}|STAGE (?:"+stages+r")|POLICY (?:BEFORE [0-2]|AFTER [0-2]|SET (?:TRUE|FALSE|SKIPPED_ALREADY_REGULAR))|WINDOW [1-9][0-9]{0,9}|DECLARED_EXIT (?:BUNDLE_ID_MISMATCH 27|CWD_CHANGE_FAILED 28|POLICY_NOT_REGULAR 29|RUN_RETURNED 30))")
+          obs_re=re.compile(r"(?:OBSERVE_IDENTITY=UNVERIFIED|OBSERVE_METADATA=UNAVAILABLE|OBSERVE_IDENTITY=VERIFIED (?:mapped=(?:true|false) )?frontmost=(?:true|false) (?:topmost_over_own_window=(?:true|false) overlaps=[0-9]{1,6} )?ls_bundle_registered=(?:true|false))")
+          stderr_classes=(b"OWNER_STDERR=RECEIPT_OPEN",b"NSInternalInconsistencyException",b"NSInvalidArgumentException",b"Trace/BPT trap",b"Abort trap")
+
+          def log(s): print(s,flush=True)
+          def read_prefix(path, limit):
+              with path.open("rb") as stream:
+                  return stream.read(limit+1)
+          def read_allowed(path):
+              data=read_prefix(path,4096)
+              if len(data)>4096: raise ValueError("receipt too large")
+              rows=data[:data.rfind(b"\n")+1].decode("ascii").splitlines()
+              if not all(line_re.fullmatch(r) for r in rows): raise ValueError("unexpected receipt")
+              for prefix in ("OWNER ","CONTEXT ","WINDOW ","DECLARED_EXIT "):
+                  if len([r for r in rows if r.startswith(prefix)])>1: raise ValueError("duplicate receipt")
+              p=next((int(r.split()[1]) for r in rows if r.startswith("OWNER ")),None)
+              w=next((int(r.split()[1]) for r in rows if r.startswith("WINDOW ")),0)
+              if p is not None and not 1<p<=2147483647: raise ValueError("bad pid")
+              if not 0<=w<=0xffffffff: raise ValueError("bad window id")
+              return rows,p,w
+          def alive(pid):
+              try: os.kill(pid,0)
+              except ProcessLookupError: return "ESRCH"
+              except PermissionError: return "EPERM"
+              return "VISIBLE"
+          def observe(arm,pid,wid):
+              try:
+                  res=subprocess.run([observer,"observe",str(pid),str(wid),binpath],cwd=work,
+                                     capture_output=True,text=True,timeout=1.5,check=False)
+                  row=res.stdout.strip()
+                  if obs_re.fullmatch(row):
+                      log(f"{arm} {row}")
+                      return row
+              except (subprocess.TimeoutExpired,OSError,UnicodeError): pass
+              log(f"{arm} OBSERVE=UNAVAILABLE")
+              return ""
+          def arm(kind):
+              log(f"ARM={kind}")
+              receipt=work/"receipt.log"; err=work/"owner-stderr.log"
+              for path in (receipt,err):
+                  path.unlink(missing_ok=True)
+                  path.touch(mode=0o600)
+              direct=None; rows=[]; pid=None; verified=False; mapped=False
+              asked_cleanup=False; end="NOT_STARTED"; open_rc=None; invalid=False
+              try:
+                  with err.open("wb") as ef:
+                      if kind=="DIRECT":
+                          direct=subprocess.Popen([binpath,"owner",str(work)],cwd=work,stdin=subprocess.DEVNULL,
+                                                  stdout=subprocess.DEVNULL,stderr=ef)
+                          log(f"{kind} SPAWNED=1")
+                      else:
+                          launch=subprocess.run(["/usr/bin/open","-n","--stdout","/dev/null","--stderr",str(err),
+                                                 bundle,"--args","owner",str(work)],cwd=work,stdin=subprocess.DEVNULL,
+                                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=8)
+                          open_rc=launch.returncode
+                          log(f"{kind} OPEN_REQUEST_RC={open_rc}")
+                          if open_rc: end="OPEN_REQUEST_FAILED"
+                      deadline=time.monotonic()+12
+                      last_observation=0
+                      while time.monotonic()<deadline and not open_rc:
+                          new,reported,wid=read_allowed(receipt)
+                          if new[:len(rows)]!=rows: raise ValueError("receipt changed")
+                          for row in new[len(rows):]: log(f"{kind} RECEIPT {row}")
+                          rows=new
+                          if reported is not None:
+                              if direct is not None and reported!=direct.pid: raise ValueError("direct PID mismatch")
+                              pid=reported
+                          availability=alive(pid) if pid else None
+                          if availability=="VISIBLE" and time.monotonic()-last_observation>0.30:
+                              if not verified or wid and not mapped:
+                                  observed=observe(kind,pid,wid)
+                                  verified=verified or "IDENTITY=VERIFIED" in observed
+                                  mapped=mapped or "mapped=true" in observed
+                                  last_observation=time.monotonic()
+                          if direct is not None and direct.poll() is not None:
+                              end="DIRECT_WAIT_STATUS"; break
+                          if availability in ("ESRCH","EPERM"):
+                              end="OWNER_"+availability; break
+                          time.sleep(0.06)
+                      else:
+                          if not open_rc: end="OWNER_TIMEOUT"
+              except subprocess.TimeoutExpired:
+                  end="OPEN_REQUEST_TIMEOUT"
+              except (OSError,ValueError,UnicodeError):
+                  end="RECEIPT_OR_LAUNCH_ERROR"; invalid=True
+              finally:
+                  # Read the final whitelist prefix even when the process died between two polls.
+                  def final_read():
+                      nonlocal rows,pid
+                      try:
+                          newer,reported,_=read_allowed(receipt)
+                          if newer[:len(rows)]==rows:
+                              for row in newer[len(rows):]: log(f"{kind} FINAL_RECEIPT {row}")
+                              rows=newer
+                              if reported and (direct is None or direct.pid==reported): pid=reported
+                      except (OSError,ValueError,UnicodeError): log(f"{kind} FINAL_RECEIPT_INVALID=1")
+                  final_read()
+                  if direct is not None:
+                      if direct.poll() is None:
+                          asked_cleanup=True
+                          direct.terminate()
+                          try: direct.wait(timeout=2)
+                          except subprocess.TimeoutExpired:
+                              direct.kill(); direct.wait(timeout=2)
+                      log(f"{kind} DIRECT_WAIT_STATUS={direct.returncode} CLEANUP_SIGNAL_SENT={int(asked_cleanup)}")
+                  else:
+                      if pid and alive(pid)=="VISIBLE":
+                          try:
+                              res=subprocess.run([observer,"terminate-exact",str(pid),binpath],cwd=work,
+                                                 capture_output=True,text=True,timeout=1.5,check=False)
+                              asked_cleanup=res.returncode==0
+                              if asked_cleanup:
+                                  log(f"{kind} CLEANUP_EXACT_IDENTITY=VERIFIED")
+                                  for _ in range(20):
+                                      if alive(pid)!="VISIBLE": break
+                                      time.sleep(0.05)
+                          except (OSError,subprocess.TimeoutExpired,UnicodeError): pass
+                      log(f"{kind} OWNER_WAIT_STATUS=UNAVAILABLE_LAUNCHSERVICES CLEANUP_SIGNAL_SENT={int(asked_cleanup)}")
+                  final_read()
+                  try:
+                      raw=read_prefix(err,4096)
+                      classes=",".join(m.decode() for m in stderr_classes if m in raw) or "NONE_ALLOWLISTED"
+                      log(f"{kind} STDERR_SUMMARY={classes} TRUNCATED={int(len(raw)>4096)}")
+                  except OSError: log(f"{kind} STDERR_SUMMARY=UNAVAILABLE")
+                  receipt.unlink(missing_ok=True); err.unlink(missing_ok=True)
+              last=next((r.replace("STAGE ","") for r in reversed(rows) if r.startswith("STAGE ")),"NO_STAGE")
+              barrier=(direct is None or direct.poll() is not None) and (pid is None or alive(pid)=="ESRCH")
+              log(f"{kind} END={end} LAST_STAGE={last} PID_EXE_VERIFIED={int(verified)} WINDOW_MAPPED_EXTERNAL={int(mapped)} CLEAN_BARRIER={int(barrier)}")
+              return mapped and verified and not invalid,barrier
+
+          def main():
+              log("PLAN=DIRECT_THEN_LAUNCHSERVICES MATCHED_APP_BUNDLE_ARGV_AND_APPKIT_CWD=1 NO_WK_OR_SCREENSHOTS=1")
+              direct,clean=arm("DIRECT")
+              if not clean:
+                  log("B_ARM=UNMEASURED_CLEAN_BARRIER")
+                  return 43
+              ls,_=arm("LS")
+              log(f"AB_MAPPED DIRECT={int(direct)} LS={int(ls)}")
+              return 0 if direct and ls else 43
+
+          if __name__=="__main__": sys.exit(main())
+          PY

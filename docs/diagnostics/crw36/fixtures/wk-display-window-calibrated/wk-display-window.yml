@@ -1,0 +1,552 @@
+name: CRW 36 calibrated display crop versus window capture
+on:
+  push:
+    branches: ['codex/crw36-xcode27-wk-display-window-calibrated']
+permissions: {}
+jobs:
+  compare-display-window:
+    if: >-
+      github.repository == 'danvilig/codex-remote-web' &&
+      github.ref == 'refs/heads/codex/crw36-xcode27-wk-display-window-calibrated' &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      github.run_attempt == '1'
+    runs-on: xcode-27
+    timeout-minutes: 6
+    steps:
+      - name: Compare exact owned window with stock synthetic-region display capture
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          sw_vers
+          uname -m
+          printf 'ImageOS=%s ImageVersion=%s\n' "$(printenv ImageOS || true)" "$(printenv ImageVersion || true)"
+          test "$(uname -m)" = arm64
+          test "$(printenv RUNNER_ENVIRONMENT)" = github-hosted
+          case "$(sw_vers -productVersion)" in 27.*) ;; *) exit 30 ;; esac
+          d="$(mktemp -d "$RUNNER_TEMP/appkit-sck.XXXXXXXX")"
+          trap 'rm -rf "$d"' EXIT
+          cat >"$d/fixture.swift" <<'SWIFT'
+          import AppKit
+          import CoreGraphics
+          import Darwin
+          import Dispatch
+          import Foundation
+          import ImageIO
+          import ScreenCaptureKit
+          import WebKit
+
+          private let palette = [[245,20,22], [18,230,36], [24,40,245], [243,221,22]]
+
+          private let anchorColors = [[231,28,215], [13,220,224]]
+          private let anchorCenters = [[8,11], [43,89]]
+
+          private final class MarkerView: NSView {
+              override var isFlipped: Bool { true }
+              override func draw(_ dirty: NSRect) {
+                  let w = bounds.width / 2, h = bounds.height / 2
+                  for (i, rgb) in palette.enumerated() {
+                      NSColor(srgbRed: CGFloat(rgb[0])/255, green: CGFloat(rgb[1])/255,
+                              blue: CGFloat(rgb[2])/255, alpha: 1).setFill()
+                      NSBezierPath(rect: NSRect(x: CGFloat(i%2)*w, y: CGFloat(i/2)*h,
+                                                width: w, height: h)).fill()
+                  }
+                  for (i, rgb) in anchorColors.enumerated() {
+                      let cx = CGFloat(anchorCenters[i][0]) * 6.4
+                      let cy = CGFloat(anchorCenters[i][1]) * 4.8
+                      NSColor(srgbRed: CGFloat(rgb[0])/255, green: CGFloat(rgb[1])/255,
+                              blue: CGFloat(rgb[2])/255, alpha: 1).setFill()
+                      NSBezierPath(rect: NSRect(x: cx-12, y: cy-12, width: 24, height: 24)).fill()
+                  }
+              }
+          }
+
+          private func scalar(_ line: String) {
+              FileHandle.standardOutput.write(Data((line + "\n").utf8))
+          }
+
+          private func finish(_ stage: String, _ code: Int32, _ error: (any Error)? = nil) -> Never {
+              if let error {
+                  let e = error as NSError
+                  let domain = e.domain.range(of: #"^[A-Za-z0-9._-]{1,100}$"#,
+                                              options: .regularExpression) == nil ? "redacted" : e.domain
+                  scalar("APPKIT_SCK_RESULT=\(stage) domain=\(domain) code=\(e.code)")
+              } else {
+                  scalar("APPKIT_SCK_RESULT=\(stage)")
+              }
+              exit(code)
+          }
+
+          private enum MarkerResult { case match, webMismatch, appKitMismatch, invalidImage }
+
+          private func markerResult(_ image: CGImage, method: String, maxScale: Int, requireAnchors: Bool) -> MarkerResult {
+              let w = image.width, h = image.height
+              scalar("IMAGE_DIMS method=\(method) pixels=\(w)x\(h) expected_max_scale=\(maxScale)")
+              guard (w == 640 && h == 480) || (maxScale == 2 && w == 1280 && h == 960),
+                    let space = CGColorSpace(name: CGColorSpace.sRGB),
+                    let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+                      bytesPerRow: w*4, space: space, bitmapInfo:
+                      CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
+                    let data = ctx.data?.assumingMemoryBound(to: UInt8.self)
+              else { return .invalidImage }
+              ctx.setBlendMode(.copy)
+              ctx.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h)))
+              func hits(_ rgb: [Int], _ x: Int, _ y: Int, _ inverted: Bool, _ delta: Int) -> Int {
+                  let y0 = inverted ? 100-y : y
+                  var count = 0
+                  for dy in [-delta,0,delta] {
+                      for dx in [-delta,0,delta] {
+                          let n = ((y0+dy)*h/100*w + (x+dx)*w/100)*4
+                          if data[n+3] >= 245 && (0..<3).allSatisfy({ abs(Int(data[n+$0])-rgb[$0]) <= 40 }) {
+                              count += 1
+                          }
+                      }
+                  }
+                  return count
+              }
+              func quadrants(_ x: [Int], _ inverted: Bool) -> [Int] {
+                  (0..<4).map { hits(palette[$0], x[$0%2], $0/2 == 0 ? 25 : 75, inverted, 4) }
+              }
+              func csv(_ values: [Int]) -> String { values.map(String.init).joined(separator: ",") }
+              var qualified: [Bool] = []
+              for inverted in [false,true] {
+                  let anchors = anchorCenters.enumerated().map { i, xy in hits(anchorColors[i], xy[0], xy[1], inverted, 1) }
+                  let app = quadrants([12,37], inverted)
+                  let web = quadrants([62,87], inverted)
+                  scalar("MARKERS method=\(method) inverted=\(inverted) anchors=\(csv(anchors)) appkit=\(csv(app)) wk=\(csv(web))")
+                  // SCK's resized whole window is not the same coordinate frame as the
+                  // stock display crop of its content view; the small anchors are only
+                  // evidence on SCK, but mandatory spatial controls for the display crop.
+                  if app.allSatisfy({ $0 >= 8 }) && (!requireAnchors || anchors.allSatisfy({ $0 >= 8 })) {
+                      qualified.append(web.allSatisfy({ $0 >= 8 }))
+                  }
+              }
+              guard qualified.count == 1 else { return .appKitMismatch }
+              return qualified[0] ? .match : .webMismatch
+          }
+
+          private func report(_ image: CGImage, method: String, maxScale: Int, requireAnchors: Bool) -> Never {
+              switch markerResult(image, method: method, maxScale: maxScale, requireAnchors: requireAnchors) {
+              case .match: finish("APPKIT_AND_WEB_PASS", 0)
+              case .webMismatch: finish("APPKIT_PASS_WEB_MARKER_MISMATCH", 24)
+              case .appKitMismatch: finish("UNMEASURED_APPKIT_GEOMETRY_CONTROL", 41)
+              case .invalidImage: finish("UNMEASURED_IMAGE_SHAPE", 26)
+              }
+          }
+
+          @MainActor
+          private func qualifyDisplay(pid: pid_t, id: CGWindowID, x: Int, y: Int, scale: Int) -> Never {
+              let display = CGDisplayBounds(CGMainDisplayID())
+              let area = CGRect(x:x, y:y, width:640, height:480)
+              guard display.origin == .zero, display.insetBy(dx: 2, dy: 2).contains(area) else {
+                  finish("UNMEASURED_DISPLAY_BOUNDS", 45)
+              }
+              let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+              guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                           kCGNullWindowID) as? [[String:Any]] else {
+                  finish("UNMEASURED_DISPLAY_ZORDER_QUERY", 46)
+              }
+              var found = false
+              var overlap = false
+              var recognizedContentBounds = false
+              for row in rows {
+                  guard let rectDictionary = row[kCGWindowBounds as String] as? NSDictionary,
+                        let rect = CGRect(dictionaryRepresentation: rectDictionary as CFDictionary)
+                  else { finish("UNMEASURED_DISPLAY_ZORDER_BOUNDS", 46) }
+                  let target = (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id &&
+                               (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid
+                  if target {
+                      found = true
+                      recognizedContentBounds = rect.insetBy(dx: -2, dy: -2).contains(area) &&
+                          abs(rect.minX-area.minX) <= 2 && abs(rect.maxX-area.maxX) <= 2 &&
+                          abs(rect.maxY-area.maxY) <= 2 && (-2...60).contains(area.minY-rect.minY)
+                      break
+                  }
+                  let alpha = (row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+                  if alpha > 0, rect.intersects(area) { overlap = true }
+              }
+              scalar("DISPLAY_ELIGIBILITY frontmost_app=\(front) target_topmost_over_crop=\(found && !overlap) content_bounds=\(recognizedContentBounds) backing_scale=\(scale) crop_points=\(x),\(y),640,480")
+              // The known target itself must be the foremost visible window over all of this crop.
+              // Some headless guests omit the active-app flag; exact covering window and anchors still qualify.
+              guard found && !overlap && recognizedContentBounds else {
+                  finish("UNMEASURED_DISPLAY_WINDOW_NOT_EXPOSED", 47)
+              }
+              finish("TARGET_CROP_QUALIFIED", 0)
+          }
+
+          private let html = #"""
+          <!doctype html>
+          <meta charset="utf-8">
+          <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+          <style>
+          * { box-sizing: border-box; }
+          html,body { margin:0; overflow:hidden; }
+          #marker { position:absolute; inset:0; display:grid; grid-template-columns:1fr 1fr; grid-template-rows:1fr 1fr; }
+          #c0 { background:rgb(245,20,22); } #c1 { background:rgb(18,230,36); }
+          #c2 { background:rgb(24,40,245); } #c3 { background:rgb(243,221,22); }
+          </style>
+          <div id="marker"><div id="c0"></div><div id="c1"></div><div id="c2"></div><div id="c3"></div></div>
+          <script>
+          requestAnimationFrame(() => requestAnimationFrame(() => {
+            document.getElementById("marker").dataset.frameOpportunities = "2";
+          }));
+          </script>
+          """#
+
+          private let verifyDOM = #"""
+          (() => {
+            const root = document.getElementById("marker");
+            const w = document.documentElement.clientWidth, h = document.documentElement.clientHeight;
+            if (document.readyState !== "complete" || !root || root.dataset.frameOpportunities !== "2" || w < 200 || h < 300) return false;
+            const expected = ["rgb(245,20,22)", "rgb(18,230,36)", "rgb(24,40,245)", "rgb(243,221,22)"];
+            const near = (a,b) => Math.abs(a-b) < 1;
+            return expected.every((color,i) => {
+              const marker = document.getElementById("c" + i);
+              if (!marker || marker.parentElement !== root) return false;
+              const box = marker.getBoundingClientRect(), style = getComputedStyle(marker);
+              return near(box.x, i % 2 * w / 2) && near(box.y, Math.floor(i / 2) * h / 2) &&
+                near(box.width, w / 2) && near(box.height, h / 2) &&
+                style.display !== "none" && style.visibility === "visible" && style.opacity === "1" &&
+                style.backgroundColor.replace(/\s+/g, "") === color;
+            });
+          })()
+          """#
+
+          @MainActor
+          private final class Owner: NSObject, NSApplicationDelegate, WKNavigationDelegate {
+              private var window: NSWindow?
+              private var web: WKWebView?
+              private var ready = false
+
+              func applicationDidFinishLaunching(_ notification: Notification) {
+                  let rect = NSRect(x: 0, y: 0, width: 640, height: 480)
+                  let owned = NSWindow(contentRect: rect, styleMask: [.titled, .closable],
+                                       backing: .buffered, defer: false)
+                  owned.title = "Synthetic paired AppKit WKWebView marker"
+                  owned.hasShadow = false
+                  owned.isOpaque = true
+                  let content = NSView(frame: rect)
+                  let marker = MarkerView(frame: NSRect(x: 0, y: 0, width: 320, height: 480))
+                  content.addSubview(marker)
+                  let conf = WKWebViewConfiguration()
+                  conf.websiteDataStore = .nonPersistent()
+                  let page = WKWebView(frame: NSRect(x: 320, y: 0, width: 320, height: 480), configuration: conf)
+                  page.navigationDelegate = self
+                  content.addSubview(page)
+                  owned.contentView = content
+                  window = owned
+                  web = page
+                  owned.center()
+                  owned.makeKeyAndOrderFront(nil)
+                  NSApplication.shared.activate()
+                  owned.displayIfNeeded()
+                  scalar("OWNER_STAGE=WEB_LOCAL_LOAD")
+                  page.loadHTMLString(html, baseURL: nil)
+              }
+
+              func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                  guard webView === web && !ready else { return }
+                  scalar("OWNER_STAGE=WEB_DOM_CHECK")
+                  Task { await checkDOM(webView) }
+              }
+
+              private func checkDOM(_ page: WKWebView) async {
+                  do {
+                      for _ in 0..<30 {
+                          let result = try await page.evaluateJavaScript(verifyDOM)
+                          if (result as? Bool) == true {
+                              guard let number = window?.windowNumber, let id = CGWindowID(exactly: number), id > 1
+                              else { ownerFail("NO_WINDOW_ID") }
+                              guard let window, let display = NSScreen.screens.first,
+                                    (display.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == CGMainDisplayID(),
+                                    window.screen == display, display.frame.origin == .zero,
+                                    let ownerView = window.contentView
+                              else { ownerFail("NO_PRIMARY_DISPLAY_GEOMETRY") }
+                              let content = window.convertToScreen(ownerView.convert(ownerView.bounds, to: nil))
+                              let x = Int(content.minX.rounded()), y = Int((display.frame.maxY-content.maxY).rounded())
+                              let scale = Int(window.backingScaleFactor)
+                              guard content.width == 640, content.height == 480, x >= 2, y >= 2,
+                                    x+640 <= Int(display.frame.width)-2, y+480 <= Int(display.frame.height)-2,
+                                    (scale == 1 || scale == 2), CGFloat(scale) == window.backingScaleFactor
+                              else { ownerFail("NO_PRIMARY_DISPLAY_GEOMETRY") }
+                              ready = true
+                              scalar("OWNER_STAGE=WEB_DOM_READY_2RAF")
+                              scalar("READY \(getpid()) \(id) \(x) \(y) \(scale) WEB_DOM_OK")
+                              return
+                          }
+                          try await Task.sleep(nanoseconds: 100_000_000)
+                      }
+                      ownerFail("WEB_DOM_TIMEOUT")
+                  } catch { ownerFail("WEB_DOM_SCRIPT", error) }
+              }
+
+              func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
+                  ownerFail("WEB_NAV_PROVISIONAL", error)
+              }
+              func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
+                  ownerFail("WEB_NAV_COMMITTED", error)
+              }
+              func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+                  ownerFail("WEB_CONTENT_TERMINATED")
+              }
+
+              private func ownerFail(_ stage: String, _ error: (any Error)? = nil) -> Never {
+                  if let error {
+                      let e = error as NSError
+                      let domain = e.domain.range(of: #"^[A-Za-z0-9._-]{1,100}$"#,
+                                                  options: .regularExpression) == nil ? "redacted" : e.domain
+                      scalar("OWNER_ERROR=\(stage) domain=\(domain) code=\(e.code)")
+                  } else {
+                      scalar("OWNER_ERROR=\(stage)")
+                  }
+                  exit(42)
+              }
+          }
+
+          @MainActor
+          private final class Capture: NSObject, NSApplicationDelegate {
+              let pid: pid_t
+              let id: CGWindowID
+              init(pid: pid_t, id: CGWindowID) {
+                  self.pid = pid
+                  self.id = id
+                  super.init()
+              }
+              func applicationDidFinishLaunching(_ notification: Notification) {
+                  scalar("APPKIT_SCK_STAGE=BOOTSTRAP_READY")
+                  Task {
+                      await probe()
+                  }
+              }
+              private func probe() async {
+                  scalar("APPKIT_SCK_STAGE=PERMISSION_CHECK")
+                  guard CGPreflightScreenCaptureAccess() else { finish("UNMEASURED_PERMISSION", 21) }
+                  scalar("APPKIT_SCK_STAGE=WINDOW_QUERY")
+                  var match: SCWindow?
+                  do {
+                      for _ in 0..<10 {
+                          try await Task.sleep(nanoseconds: 200_000_000)
+                          let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                          let same = content.windows.filter { $0.windowID == id &&
+                              $0.owningApplication?.processID == pid }
+                          if same.count == 1 { match = same[0]; break }
+                      }
+                  } catch { finish("UNMEASURED_WINDOW_QUERY", 22, error) }
+                  guard let match else { finish("UNMEASURED_OWNED_WINDOW", 23) }
+                  scalar("APPKIT_SCK_STAGE=CAPTURE_IMAGE")
+                  let config = SCStreamConfiguration()
+                  config.width = 640
+                  config.height = 480
+                  config.showsCursor = false
+                  config.ignoreShadowsSingleWindow = true
+                  do {
+                      scalar("EXTERNAL_REQUEST_UPTIME_NS=\(DispatchTime.now().uptimeNanoseconds)")
+                      let image = try await SCScreenshotManager.captureImage(
+                          contentFilter: SCContentFilter(desktopIndependentWindow: match),
+                          configuration: config)
+                      report(image, method: "SCK_WINDOW", maxScale: 1, requireAnchors: false)
+                  } catch { finish("UNMEASURED_CAPTURE_ERROR", 25, error) }
+              }
+          }
+
+          @main
+          private enum Main {
+              @MainActor static func main() {
+                  let args = Array(CommandLine.arguments.dropFirst())
+                  if args == ["owner"] {
+                      let app = NSApplication.shared
+                      let owner = Owner()
+                      guard app.setActivationPolicy(.regular) else { exit(27) }
+                      app.delegate = owner
+                      withExtendedLifetime(owner) { app.run() }
+                      exit(29)
+                  }
+                  if args.count == 2, args[0] == "decode-display",
+                     let scale = Int(args[1]), (1...2).contains(scale) {
+                      let data = FileHandle.standardInput.readDataToEndOfFile()
+                      guard data.count <= 12*1024*1024, data.count > 0,
+                            let source = CGImageSourceCreateWithData(data as CFData, nil),
+                            CGImageSourceGetCount(source) == 1,
+                            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString:Any],
+                            let w = props[kCGImagePropertyPixelWidth] as? Int,
+                            let h = props[kCGImagePropertyPixelHeight] as? Int,
+                            (w == 640 && h == 480) || (scale == 2 && w == 1280 && h == 960),
+                            let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+                      else { finish("UNMEASURED_DISPLAY_PNG_SHAPE_OR_DECODE", 48) }
+                      report(image, method: "STOCK_DISPLAY_CROP", maxScale: scale, requireAnchors: true)
+                  }
+                  if args.count == 6, args[0] == "qualify-display",
+                     let pid = pid_t(args[1]), pid > 1, pid != getpid(),
+                     let id = CGWindowID(args[2]), id > 1,
+                     let x = Int(args[3]), let y = Int(args[4]),
+                     (2...16000).contains(x), (2...16000).contains(y),
+                     let scale = Int(args[5]), (1...2).contains(scale) {
+                      qualifyDisplay(pid: pid, id: id, x: x, y: y, scale: scale)
+                  }
+                  guard args.count == 3, args[0] == "capture",
+                        let pid = pid_t(args[1]), pid > 1, pid != getpid(),
+                        let id = CGWindowID(args[2]), id > 1 else {
+                      finish("UNMEASURED_BAD_RECEIPT", 28)
+                  }
+                  scalar("APPKIT_SCK_STAGE=BOOTSTRAP_START")
+                  let app = NSApplication.shared
+                  let capture = Capture(pid: pid, id: id)
+                  guard app.setActivationPolicy(.accessory) else { finish("UNMEASURED_CAPTURE_BOOTSTRAP", 39) }
+                  app.delegate = capture
+                  withExtendedLifetime(capture) { app.run() }
+                  finish("UNMEASURED_CAPTURE_LOOP_EXIT", 40)
+              }
+          }
+          SWIFT
+          unset DEVELOPER_DIR SDKROOT TOOLCHAINS MACOSX_DEPLOYMENT_TARGET
+          xcode-select -p
+          xcodebuild -version
+          xcrun swiftc --version
+          xcrun --sdk macosx --show-sdk-version
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          printf 'MACOS_SDK_PATH=%s\n' "$sdk"
+          xcrun swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos14.0 \
+            -sdk "$sdk" "$d/fixture.swift" -o "$d/fixture"
+          xcrun vtool -show-build "$d/fixture"
+          python3 - "$d/fixture" "$d" <<'PY'
+          import os, re, select, subprocess, sys, tempfile, time
+          from pathlib import Path
+
+          fixture, work = sys.argv[1:3]
+          max_png = 12 * 1024 * 1024
+
+          def owner_ready(proc):
+              deadline, buf, total = time.monotonic() + 18, b"", 0
+              fd = proc.stdout.fileno()
+              stages = []
+              while total <= 2048:
+                  if b"\n" not in buf:
+                      wait = deadline - time.monotonic()
+                      if wait <= 0 or not select.select([fd], [], [], wait)[0]:
+                          return None, "UNMEASURED_OWNER_TIMEOUT", 33
+                      chunk = os.read(fd, 256)
+                      if not chunk:
+                          return None, "UNMEASURED_OWNER_EXIT", 34
+                      total += len(chunk)
+                      if total > 2048:
+                          break
+                      buf += chunk
+                      continue
+                  line, buf = buf.split(b"\n", 1)
+                  stage = re.fullmatch(rb"OWNER_STAGE=WEB_(LOCAL_LOAD|DOM_CHECK|DOM_READY_2RAF)", line)
+                  error = re.fullmatch(rb"OWNER_ERROR=(NO_WINDOW_ID|NO_PRIMARY_DISPLAY_GEOMETRY|WEB_DOM_TIMEOUT|WEB_DOM_SCRIPT|WEB_NAV_PROVISIONAL|WEB_NAV_COMMITTED|WEB_CONTENT_TERMINATED)( domain=[A-Za-z0-9._-]{1,100} code=-?[0-9]{1,15})?", line)
+                  if stage or error:
+                      print(line.decode("ascii"), flush=True)
+                      if stage:
+                          stages.append(stage[1])
+                      continue
+                  row = re.fullmatch(rb"READY ([1-9][0-9]{0,9}) ([1-9][0-9]{0,9}) ([1-9][0-9]{0,4}) ([1-9][0-9]{0,4}) ([12]) WEB_DOM_OK", line)
+                  if stages != [b'LOCAL_LOAD', b'DOM_CHECK', b'DOM_READY_2RAF'] or not row or int(row[1]) != proc.pid or not 1 < int(row[2]) <= 0xffffffff:
+                      break
+                  return tuple(part.decode("ascii") for part in row.groups()), "OWNER_WEB_DOM_READY", 0
+              return None, "UNMEASURED_OWNER_RECEIPT", 35
+
+          def measured(cmd, timeout, data=None):
+              return subprocess.run(cmd, input=data, timeout=timeout, check=False,
+                                    stderr=subprocess.DEVNULL).returncode
+
+          def display_between(owner, receipt):
+              if owner.poll() is not None:
+                  print("DISPLAY_STAGE=UNMEASURED_OWNER_EXIT", flush=True)
+                  return 34
+              pid, window, x, y, scale = receipt
+              qualify = [fixture, "qualify-display", pid, window, x, y, scale]
+              print("DISPLAY_STAGE=VERIFY_ORIGIN_AND_TOPMOST_BEFORE", flush=True)
+              if measured(qualify, 4) != 0:
+                  return 47
+              with tempfile.TemporaryDirectory(dir=work, prefix="synthetic-only-") as tmp:
+                  image = Path(tmp)/"synthetic-crop.png"
+                  print(f"DISPLAY_STAGE=STOCK_REGION_REQUEST_UPTIME_NS ns={time.monotonic_ns()}", flush=True)
+                  try:
+                      rc = measured(["/usr/sbin/screencapture", "-x", "-T0", "-tpng", f"-R{x},{y},640,480", str(image)], 8)
+                      if rc != 0 or not image.is_file():
+                          print(f"DISPLAY_STAGE=UNMEASURED_STOCK_CROP_EXIT rc={rc}", flush=True)
+                          return 49
+                      print("DISPLAY_STAGE=VERIFY_ORIGIN_AND_TOPMOST_AFTER", flush=True)
+                      if measured(qualify, 4) != 0 or owner.poll() is not None:
+                          return 47
+                      if image.stat().st_size > max_png:
+                          print("DISPLAY_STAGE=UNMEASURED_STOCK_CROP_SIZE", flush=True)
+                          return 48
+                      data = image.read_bytes()
+                  finally:
+                      image.unlink(missing_ok=True)
+              print("DISPLAY_STAGE=DECODE_SYNTHETIC_CROP_FROM_MEMORY", flush=True)
+              return measured([fixture, "decode-display", scale], 5, data)
+
+          def phase(owner, label, f):
+              t = time.monotonic_ns()
+              print(f"PHASE={label} START_UPTIME_NS={t}", flush=True)
+              try:
+                  rc = 34 if owner.poll() is not None else f()
+              except subprocess.TimeoutExpired:
+                  print(f"{label}_ERROR=UNMEASURED_TIMEOUT", flush=True)
+                  rc = 36
+              except OSError:
+                  print(f"{label}_ERROR=UNMEASURED_IO", flush=True)
+                  rc = 37
+              if owner.poll() is not None:
+                  print(f"{label}_ERROR=UNMEASURED_OWNER_EXIT rc={owner.returncode}", flush=True)
+                  rc = 34
+              print(f"{label}_RC={rc} ELAPSED_MS={(time.monotonic_ns()-t)/1e6:.0f}", flush=True)
+              return rc
+
+          def summarize(first, display, last):
+              def label(rc):
+                  return {0:"BOTH_MARKERS_PASS",24:"APPKIT_PASS_WEB_MISMATCH"}.get(rc,"UNMEASURED")
+              print(f"RESULT SCK_BEFORE={label(first)} DISPLAY={label(display)} SCK_AFTER={label(last)}", flush=True)
+              if all(r in (0,24) for r in (first,display,last)):
+                  classification = {
+                      (0,0,0): "BOTH_PATHS_PASS",
+                      (24,0,24): "DISPLAY_WK_VISIBLE_WINDOW_WK_MISSING_BRACKETED",
+                      (24,24,24): "WK_MARKER_MISSING_ON_BOTH_QUALIFIED_PATHS",
+                      (0,24,0): "WINDOW_WK_VISIBLE_DISPLAY_WK_MISSING_BRACKETED",
+                  }.get((first,display,last),"SCK_BRACKETS_DISAGREE_NOT_STABLE")
+                  print(f"COMPARISON={classification}", flush=True)
+                  return 0 if (first,display,last) == (0,0,0) else 24
+              print("COMPARISON=UNMEASURED_AT_LEAST_ONE_PATH", flush=True)
+              return 43
+
+          def run():
+              print("ORDER=SCK_WINDOW_FIRST_STOCK_DISPLAY_CROP_SCK_WINDOW_LAST NO_SOFTWARE_SNAPSHOT=1", flush=True)
+              try:
+                  owner = subprocess.Popen([fixture, "owner"], stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+              except OSError:
+                  print("PROBE_RESULT=UNMEASURED_OWNER_START", flush=True)
+                  return 32
+              try:
+                  receipt, status, rc = owner_ready(owner)
+                  print(f"PROBE_RESULT={status}", flush=True)
+                  if rc:
+                      return rc
+                  pid, wid, _, _, _ = receipt
+                  capture = lambda: measured([fixture, "capture", pid, wid], 15)
+                  first = phase(owner, "SCK_BEFORE", capture)
+                  if first not in (0,24):
+                      # Do not invoke stock screen capture when existing capture access
+                      # and synthetic-ROI controls have not already qualified.
+                      return summarize(first, 43, 43)
+                  display = phase(owner, "DISPLAY", lambda: display_between(owner, receipt))
+                  last = phase(owner, "SCK_AFTER", capture)
+                  return summarize(first, display, last)
+              finally:
+                  owner.stdout.close()
+                  if owner.poll() is None:
+                      try:
+                          owner.terminate()
+                          owner.wait(timeout=2)
+                      except ProcessLookupError:
+                          pass
+                      except subprocess.TimeoutExpired:
+                          owner.kill()
+                  owner.wait()
+
+          if __name__ == "__main__":
+              sys.exit(run())
+          PY

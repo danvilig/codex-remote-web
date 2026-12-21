@@ -1,0 +1,1080 @@
+name: CRW 36 identical synthetic executable across macOS runners
+on:
+  push:
+    branches: ['codex/crw36-xcode27-wk-runtime-parity']
+permissions: {}
+jobs:
+  xcode27:
+    if: >-
+      github.repository == 'danvilig/codex-remote-web' &&
+      github.ref == 'refs/heads/codex/crw36-xcode27-wk-runtime-parity' &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      github.run_attempt == '1'
+    runs-on: xcode-27
+    timeout-minutes: 5
+    outputs:
+      tar-sha: ${{ steps.build.outputs.tar-sha }}
+      binary-sha: ${{ steps.build.outputs.binary-sha }}
+      binary-size: ${{ steps.build.outputs.binary-size }}
+      driver-sha: ${{ steps.build.outputs.driver-sha }}
+      probe27: ${{ steps.observe.outputs.comparison }}
+      artifact-id: ${{ steps.transfer.outputs.artifact-id }}
+      artifact-digest: ${{ steps.transfer.outputs.artifact-digest }}
+    steps:
+      - name: Compile the synthetic fixture once on verified macOS 27
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          sw_vers
+          printf 'RUNNER_ARCH=%s RUNNER_ENVIRONMENT=%s IMAGE_OS=%s IMAGE_VERSION=%s\n' "$(uname -m)" "$RUNNER_ENVIRONMENT" "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          test "$(uname -m)" = arm64
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          case "$(sw_vers -productVersion)" in 27.*) ;; *) echo 'UNMEASURED_NOT_MACOS27'; exit 30 ;; esac
+          unset SDKROOT TOOLCHAINS MACOSX_DEPLOYMENT_TARGET
+          export DEVELOPER_DIR=/Applications/Xcode_27.1.app/Contents/Developer
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version
+          test "$(xcodebuild -version | awk '/^Build version / { print $3 }')" = 27A9275
+          xcrun swiftc --version
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          test "$(xcrun --sdk macosx --show-sdk-version)" = 27.0
+          printf 'COMPILE_SDK_PATH=%s\n' "$sdk"
+          d="$RUNNER_TEMP/crw36-runtime-parity"
+          mkdir -m 700 "$d"
+          cat >"$d/fixture.swift" <<'SWIFT'
+          import AppKit
+          import CoreGraphics
+          import Darwin
+          import Dispatch
+          import Foundation
+          import ImageIO
+          import ScreenCaptureKit
+          import WebKit
+
+          private let palette = [[245,20,22], [18,230,36], [24,40,245], [243,221,22]]
+
+          private final class MarkerView: NSView {
+              override var isFlipped: Bool { true }
+              override func draw(_ dirty: NSRect) {
+                  let w = bounds.width / 2, h = bounds.height / 2
+                  for (i, rgb) in palette.enumerated() {
+                      NSColor(srgbRed: CGFloat(rgb[0])/255, green: CGFloat(rgb[1])/255,
+                              blue: CGFloat(rgb[2])/255, alpha: 1).setFill()
+                      NSBezierPath(rect: NSRect(x: CGFloat(i%2)*w, y: CGFloat(i/2)*h,
+                                                width: w, height: h)).fill()
+                  }
+              }
+          }
+
+          private func scalar(_ line: String) {
+              FileHandle.standardOutput.write(Data((line + "\n").utf8))
+          }
+
+          private func finish(_ stage: String, _ code: Int32, _ error: (any Error)? = nil) -> Never {
+              if let error {
+                  let e = error as NSError
+                  let domain = e.domain.range(of: #"^[A-Za-z0-9._-]{1,100}$"#,
+                                              options: .regularExpression) == nil ? "redacted" : e.domain
+                  scalar("APPKIT_SCK_RESULT=\(stage) domain=\(domain) code=\(e.code)")
+              } else {
+                  scalar("APPKIT_SCK_RESULT=\(stage)")
+              }
+              exit(code)
+          }
+
+          private enum MarkerResult { case match, webMismatch, appKitMismatch, invalidImage }
+
+          private struct Counts {
+              let top: [Int]
+              let bottom: [Int]
+              var topPasses: Bool { top.allSatisfy { $0 >= 8 } }
+              var bottomPasses: Bool { bottom.allSatisfy { $0 >= 8 } }
+              var matches: Bool { topPasses || bottomPasses }
+          }
+
+          private func readMarkers(_ image: CGImage, centers: [[Int]]) -> [Counts]? {
+              let w = image.width, h = image.height
+              guard (200...1920).contains(w), (300...1440).contains(h),
+                    let space = CGColorSpace(name: CGColorSpace.sRGB),
+                    let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+                      bytesPerRow: w*4, space: space, bitmapInfo:
+                      CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
+                    let data = ctx.data?.assumingMemoryBound(to: UInt8.self)
+              else { return nil }
+              ctx.setBlendMode(.copy)
+              ctx.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h)))
+              func hits(_ order: [Int], _ x: [Int]) -> [Int] {
+                  (0..<4).map { i in
+                      let rgb = palette[order[i]], x0 = x[i%2], y0 = i/2 == 0 ? 25 : 75
+                      var count = 0
+                      for dy in [-4,0,4] {
+                          for dx in [-4,0,4] {
+                              let n = ((y0+dy)*h/100*w + (x0+dx)*w/100)*4
+                              if data[n+3] >= 245 && (0..<3).allSatisfy({ abs(Int(data[n+$0])-rgb[$0]) <= 40 }) {
+                                  count += 1
+                              }
+                          }
+                      }
+                      return count
+                  }
+              }
+              return centers.map { Counts(top: hits([0,1,2,3], $0), bottom: hits([2,3,0,1], $0)) }
+          }
+
+          private func reportCounts(_ label: String, _ counts: Counts) {
+              let csv = { (values: [Int]) in values.map { String($0) }.joined(separator: ",") }
+              scalar("\(label)_MARKERS_TOP=\(csv(counts.top)) BOTTOM=\(csv(counts.bottom))")
+          }
+
+          private func markerResult(_ image: CGImage) -> MarkerResult {
+              scalar("EXTERNAL_DIMENSIONS=\(image.width)x\(image.height)")
+              guard image.width == 640, image.height == 480,
+                    let counts = readMarkers(image, centers: [[12,37],[62,87]])
+              else { return .invalidImage }
+              reportCounts("EXTERNAL_APPKIT", counts[0])
+              reportCounts("EXTERNAL_WK", counts[1])
+              if counts[0].topPasses { return counts[1].topPasses ? .match : .webMismatch }
+              if counts[0].bottomPasses { return counts[1].bottomPasses ? .match : .webMismatch }
+              return .appKitMismatch
+          }
+
+          private func reportInternal(_ label: String, _ image: CGImage?) {
+              guard let image else { scalar("\(label)_RESULT=UNMEASURED_NO_IMAGE"); return }
+              scalar("\(label)_DIMENSIONS=\(image.width)x\(image.height)")
+              guard abs(Double(image.width) / Double(image.height) - 2.0 / 3.0) <= 0.02,
+                    let counts = readMarkers(image, centers: [[25,75]])?.first
+              else { scalar("\(label)_RESULT=UNMEASURED_DIMENSIONS_OR_BITMAP"); return }
+              reportCounts(label, counts)
+              scalar("\(label)_RESULT=\(counts.matches ? "PASS" : "MARKER_MISMATCH")")
+          }
+
+          private let html = #"""
+          <!doctype html>
+          <meta charset="utf-8">
+          <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+          <style>
+          * { box-sizing: border-box; }
+          html,body { margin:0; overflow:hidden; }
+          #marker { position:absolute; inset:0; display:grid; grid-template-columns:1fr 1fr; grid-template-rows:1fr 1fr; }
+          #c0 { background:rgb(245,20,22); } #c1 { background:rgb(18,230,36); }
+          #c2 { background:rgb(24,40,245); } #c3 { background:rgb(243,221,22); }
+          </style>
+          <div id="marker"><div id="c0"></div><div id="c1"></div><div id="c2"></div><div id="c3"></div></div>
+          <script>
+          requestAnimationFrame(() => requestAnimationFrame(() => {
+            document.getElementById("marker").dataset.frameOpportunities = "2";
+          }));
+          </script>
+          """#
+
+          private let verifyDOM = #"""
+          (() => {
+            const root = document.getElementById("marker");
+            const w = document.documentElement.clientWidth, h = document.documentElement.clientHeight;
+            if (document.readyState !== "complete" || !root || root.dataset.frameOpportunities !== "2" || w < 200 || h < 300) return false;
+            const expected = ["rgb(245,20,22)", "rgb(18,230,36)", "rgb(24,40,245)", "rgb(243,221,22)"];
+            const near = (a,b) => Math.abs(a-b) < 1;
+            return expected.every((color,i) => {
+              const marker = document.getElementById("c" + i);
+              if (!marker || marker.parentElement !== root) return false;
+              const box = marker.getBoundingClientRect(), style = getComputedStyle(marker);
+              return near(box.x, i % 2 * w / 2) && near(box.y, Math.floor(i / 2) * h / 2) &&
+                near(box.width, w / 2) && near(box.height, h / 2) &&
+                style.display !== "none" && style.visibility === "visible" && style.opacity === "1" &&
+                style.backgroundColor.replace(/\s+/g, "") === color;
+            });
+          })()
+          """#
+
+          @MainActor
+          private final class Owner: NSObject, NSApplicationDelegate, WKNavigationDelegate {
+              private var window: NSWindow?
+              private var web: WKWebView?
+              private var ready = false
+
+              func applicationDidFinishLaunching(_ notification: Notification) {
+                  let rect = NSRect(x: 0, y: 0, width: 640, height: 480)
+                  let owned = NSWindow(contentRect: rect, styleMask: [.titled, .closable],
+                                       backing: .buffered, defer: false)
+                  owned.title = "Synthetic paired AppKit WKWebView marker"
+                  owned.hasShadow = false
+                  owned.isOpaque = true
+                  let content = NSView(frame: rect)
+                  let marker = MarkerView(frame: NSRect(x: 0, y: 0, width: 320, height: 480))
+                  content.addSubview(marker)
+                  let conf = WKWebViewConfiguration()
+                  conf.websiteDataStore = .nonPersistent()
+                  let page = WKWebView(frame: NSRect(x: 320, y: 0, width: 320, height: 480), configuration: conf)
+                  page.navigationDelegate = self
+                  content.addSubview(page)
+                  owned.contentView = content
+                  window = owned
+                  web = page
+                  owned.center()
+                  owned.makeKeyAndOrderFront(nil)
+                  NSApplication.shared.activate()
+                  owned.displayIfNeeded()
+                  scalar("OWNER_STAGE=WEB_LOCAL_LOAD")
+                  page.loadHTMLString(html, baseURL: nil)
+              }
+
+              func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                  guard webView === web && !ready else { return }
+                  scalar("OWNER_STAGE=WEB_DOM_CHECK")
+                  Task { await checkDOM(webView) }
+              }
+
+              private func checkDOM(_ page: WKWebView) async {
+                  do {
+                      for _ in 0..<30 {
+                          let result = try await page.evaluateJavaScript(verifyDOM)
+                          if (result as? Bool) == true {
+                              guard let number = window?.windowNumber, let id = CGWindowID(exactly: number), id > 1
+                              else { ownerFail("NO_WINDOW_ID") }
+                              guard let window,let screen=NSScreen.screens.first,
+                                    (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value==CGMainDisplayID(),
+                                    window.screen==screen,screen.frame.origin == .zero,let view=window.contentView
+                              else { ownerFail("NO_PRIMARY_CONTENT_GEOMETRY") }
+                              let content=window.convertToScreen(view.convert(view.bounds,to:nil))
+                              let x=Int(content.minX.rounded()), y=Int((screen.frame.maxY-content.maxY).rounded())
+                              guard content.width==640,content.height==480,x>=2,y>=2,
+                                    x+640<=Int(screen.frame.width)-2,y+480<=Int(screen.frame.height)-2
+                              else { ownerFail("NO_PRIMARY_CONTENT_GEOMETRY") }
+                              let raw=(try? await page.evaluateJavaScript("document.visibilityState")) as? String
+                              let dom = ["visible","hidden","prerender"].contains(raw ?? "") ? raw! : "unknown"
+                              scalar("OWNER_VISIBILITY window_visible=\(window.isVisible) key=\(window.isKeyWindow) occlusion_visible=\(window.occlusionState.contains(.visible)) view_hidden=\(page.isHiddenOrHasHiddenAncestor) dom=\(dom)")
+                              ready = true
+                              enableOneInternalRead()
+                              scalar("OWNER_STAGE=WEB_DOM_READY_2RAF")
+                              scalar("READY \(getpid()) \(id) \(x) \(y) WEB_DOM_OK")
+                              return
+                          }
+                          try await Task.sleep(nanoseconds: 100_000_000)
+                      }
+                      ownerFail("WEB_DOM_TIMEOUT")
+                  } catch { ownerFail("WEB_DOM_SCRIPT", error) }
+              }
+
+              private func enableOneInternalRead() {
+                  FileHandle.standardInput.readabilityHandler = { [weak self] input in
+                      let request = input.availableData
+                      input.readabilityHandler = nil
+                      Task { @MainActor [weak self] in
+                          guard let self else { return }
+                          guard request == Data("SNAPSHOT\n".utf8) else { self.ownerFail("INVALID_INTERNAL_COMMAND") }
+                          await self.internalRead()
+                      }
+                  }
+              }
+
+              private func internalRead() async {
+                  // This command is accepted once, only after all three qualified external measurements in the driver.
+                  // It is a separate software read and may influence future rendering.
+                  scalar("INTERNAL_STAGE=WK_REQUEST")
+                  if let web {
+                      do {
+                          let config = WKSnapshotConfiguration()
+                          config.rect = web.bounds
+                          config.afterScreenUpdates = false
+                          let image = try await web.takeSnapshot(configuration: config)
+                          var rect = NSRect(origin: .zero, size: image.size)
+                          reportInternal("INTERNAL_WK", image.cgImage(forProposedRect: &rect, context: nil, hints: nil))
+                      } catch {
+                          let e = error as NSError
+                          let domain = e.domain.range(of: #"^[A-Za-z0-9._-]{1,100}$"#,
+                                                      options: .regularExpression) == nil ? "redacted" : e.domain
+                          scalar("INTERNAL_ERROR=WK_REQUEST domain=\(domain) code=\(e.code)")
+                          scalar("INTERNAL_WK_RESULT=UNMEASURED_REQUEST_ERROR")
+                      }
+                  } else {
+                      reportInternal("INTERNAL_WK", nil)
+                  }
+                  scalar("INTERNAL_STAGE=COMPLETE")
+              }
+
+              func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
+                  ownerFail("WEB_NAV_PROVISIONAL", error)
+              }
+              func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
+                  ownerFail("WEB_NAV_COMMITTED", error)
+              }
+              func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+                  ownerFail("WEB_CONTENT_TERMINATED")
+              }
+
+              private func ownerFail(_ stage: String, _ error: (any Error)? = nil) -> Never {
+                  if let error {
+                      let e = error as NSError
+                      let domain = e.domain.range(of: #"^[A-Za-z0-9._-]{1,100}$"#,
+                                                  options: .regularExpression) == nil ? "redacted" : e.domain
+                      scalar("OWNER_ERROR=\(stage) domain=\(domain) code=\(e.code)")
+                  } else {
+                      scalar("OWNER_ERROR=\(stage)")
+                  }
+                  exit(42)
+              }
+          }
+
+          private func stockGeometry(w:Int,h:Int,frame:CGRect,content:CGRect)->(CGRect,String)? {
+              guard (640...1280).contains(w),(480...1430).contains(h) else { return nil }
+              for scale in [1.0,2.0] {
+                  if abs(Double(w)-frame.width*scale)<=1 && abs(Double(h)-frame.height*scale)<=1 && frame.contains(content) {
+                      let sx=Double(w)/frame.width, sy=Double(h)/frame.height
+                      return (CGRect(x:(content.minX-frame.minX)*sx,y:(content.minY-frame.minY)*sy,
+                                     width:content.width*sx,height:content.height*sy),"WINDOW_FRAME")
+                  }
+                  if Double(w)==content.width*scale && Double(h)==content.height*scale {
+                      return (CGRect(x:0,y:0,width:w,height:h),"EXACT_CONTENT")
+                  }
+              }
+              return nil
+          }
+          private func stockMarkers(_ image:CGImage,_ frame:CGRect,_ roi:CGRect)->MarkerResult {
+              let w=image.width,h=image.height
+              scalar("STOCK_DIMENSIONS=\(w)x\(h)")
+              guard let (area,basis)=stockGeometry(w:w,h:h,frame:frame,content:roi),
+                    CGRect(x:0,y:0,width:w,height:h).contains(area),
+                    let space=CGColorSpace(name:CGColorSpace.sRGB),
+                    let ctx=CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:w*4,space:space,
+                      bitmapInfo:CGBitmapInfo.byteOrder32Big.rawValue|CGImageAlphaInfo.premultipliedLast.rawValue),
+                    let data=ctx.data?.assumingMemoryBound(to:UInt8.self) else { return .invalidImage }
+              scalar("STOCK_CONTENT_GEOMETRY=\(basis) x=\(Int(area.minX.rounded())) y=\(Int(area.minY.rounded())) w=\(Int(area.width.rounded())) h=\(Int(area.height.rounded()))")
+              ctx.setBlendMode(.copy)
+              ctx.draw(image,in:CGRect(x:0,y:0,width:w,height:h))
+              func rgba(_ xf:Double,_ yf:Double,_ inv:Bool)->[Int] {
+                  let x=Int(area.minX+area.width*xf),y=Int(area.minY+area.height*yf)
+                  let i=((inv ? h-1-y : y)*w+x)*4
+                  return (0..<4).map{Int(data[i+$0])}
+              }
+              func paletteScores(_ x:[Int],_ inv:Bool)->[Int] {
+                  (0..<4).map { n in
+                      var hits=0
+                      for dx in [-4,0,4] { for dy in [-4,0,4] {
+                          let p=rgba(Double(x[n%2]+dx)/100,Double((n<2 ? 25:75)+dy)/100,inv)
+                          if p[3]>=245 && (0..<3).allSatisfy({abs(p[$0]-palette[n][$0])<=40}) { hits+=1 }
+                      }}
+                      return hits
+                  }
+              }
+              let app=Counts(top:paletteScores([12,37],false),bottom:paletteScores([12,37],true))
+              let web=Counts(top:paletteScores([62,87],false),bottom:paletteScores([62,87],true))
+              reportCounts("STOCK_APPKIT",app);reportCounts("STOCK_WK",web)
+              guard app.topPasses != app.bottomPasses else { return .appKitMismatch }
+              var mins=[255,255,255],maxes=[0,0,0],opaque=0
+              for j in 0..<8 { for i in 0..<8 {
+                  let p=rgba(0.56+Double(i)*0.05,0.13+Double(j)*0.10,app.bottomPasses)
+                  if p[3]>=245 { opaque+=1 }
+                  for c in 0..<3 { mins[c]=min(mins[c],p[c]);maxes[c]=max(maxes[c],p[c]) }
+              }}
+              let span=(0..<3).map{maxes[$0]-mins[$0]}
+              scalar("STOCK_WK_ROI_SAMPLES=64 opaque=\(opaque) rgb_span=\(span[0]),\(span[1]),\(span[2]) rgb_min=\(mins[0]),\(mins[1]),\(mins[2]) rgb_max=\(maxes[0]),\(maxes[1]),\(maxes[2])")
+              return (app.topPasses ? web.topPasses : web.bottomPasses) ? .match : .webMismatch
+          }
+          private func pixelReceipt(_ arm:Arm,_ result:MarkerResult) {
+              let stage:String
+              switch result {
+              case .match:stage="BOTH_PASS"
+              case .webMismatch:stage="APPKIT_PASS_WK_MISSING"
+              case .appKitMismatch:stage="UNMEASURED_NATIVE_MARKERS"
+              case .invalidImage:stage="UNMEASURED_IMAGE_SHAPE"
+              }
+              scalar("ARM=\(arm.rawValue) PIXEL_RESULT=\(stage)")
+          }
+          private func exactSourceProcess(pid:pid_t) -> Bool {
+              var raw=[CChar](repeating:0,count:4096)
+              guard proc_pidpath(pid,&raw,UInt32(raw.count))>0 else { return false }
+              return URL(fileURLWithPath:String(cString:raw)).resolvingSymlinksInPath().path ==
+                  URL(fileURLWithPath:CommandLine.arguments[0]).resolvingSymlinksInPath().path
+          }
+          private func ownedContentInFrame(_ roi:CGRect,_ frame:CGRect)->Bool {
+              frame.insetBy(dx:-1,dy:-1).contains(roi) &&
+              abs(frame.minX-roi.minX)<=2 && abs(frame.maxX-roi.maxX)<=2 &&
+              abs(frame.maxY-roi.maxY)<=2 && (-2...65).contains(roi.minY-frame.minY)
+          }
+          private func positiveNative(_ result:MarkerResult?) -> Bool {
+              switch result {
+              case .match, .webMismatch: return true
+              default: return false
+              }
+          }
+          private enum Arm: String { case a1="A1_WINDOW", b="B_STOCK_EXACT_WINDOW", a2="A2_WINDOW" }
+          private struct Observation { let arm:Arm; let result:MarkerResult? }
+          private func summary(_ observations:[Observation]) -> Never {
+              let values=observations.map{ item -> String in
+                  switch item.result {
+                  case .match: return "BOTH_PASS"
+                  case .webMismatch: return "APPKIT_PASS_WK_MISSING"
+                  default: return "UNMEASURED"
+                  }
+              }
+              scalar("RESULT A1=\(values[0]) B=\(values[1]) A2=\(values[2])")
+              let conclusion: String
+              if values.contains("UNMEASURED") { conclusion="UNMEASURED_AT_LEAST_ONE_ARM" }
+              else if values[0] != values[2] { conclusion="UNSTABLE_A_BRACKETS" }
+              else if values[0]==values[1] {
+                  conclusion=values[0]=="BOTH_PASS" ? "BOTH_INTERFACES_PASS" : "WK_MISSING_IN_BOTH_QUALIFIED_INTERFACES"
+              } else if values[1]=="BOTH_PASS" { conclusion="STOCK_EXACT_WK_VISIBLE_WHILE_SCK_MISSES" }
+              else { conclusion="SCK_WK_VISIBLE_WHILE_STOCK_EXACT_MISSES" }
+              scalar("COMPARISON=\(conclusion)")
+              exit(conclusion=="BOTH_INTERFACES_PASS" ? 0 : values.contains("UNMEASURED") ? 43 : 24)
+          }
+
+          @available(macOS 15.2, *)
+          @MainActor private final class Capture: NSObject, NSApplicationDelegate {
+              let pid:pid_t, id:CGWindowID, roi:CGRect
+              init(pid:pid_t,id:CGWindowID,x:Int,y:Int){
+                  self.pid=pid;self.id=id;self.roi=CGRect(x:x,y:y,width:640,height:480)
+              }
+              func applicationDidFinishLaunching(_ notification:Notification){
+                  scalar("CAPTURE_STAGE=BOOTSTRAP_READY")
+                  Task { await probe() }
+              }
+              private func error(_ arm:Arm,_ stage:String,_ error:any Error){
+                  let e=error as NSError
+                  let domain=e.domain.range(of:#"^[A-Za-z0-9._-]{1,100}$"#,options:.regularExpression)==nil ? "redacted":e.domain
+                  scalar("ARM=\(arm.rawValue) STAGE=\(stage) domain=\(domain) code=\(e.code)")
+              }
+              private func currentWindowBounds() -> CGRect? {
+                  guard exactSourceProcess(pid:pid),
+                        let rows=CGWindowListCopyWindowInfo([.optionIncludingWindow],id) as? [[String:Any]],
+                        rows.count==1,let row=rows.first,
+                        (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value==id,
+                        (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value==pid,
+                        let sharing=(row[kCGWindowSharingState as String] as? NSNumber)?.uint32Value,
+                        sharing != CGWindowSharingType.none.rawValue,
+                        let d=row[kCGWindowBounds as String] as? NSDictionary,
+                        let rect=CGRect(dictionaryRepresentation:d as CFDictionary),
+                        !rect.isEmpty else { return nil }
+                  return rect
+              }
+              private func stockMeasure() async -> Observation {
+                  let arm=Arm.b
+                  let bad=Observation(arm:arm,result:nil)
+                  guard CGPreflightScreenCaptureAccess(),
+                        let frame=currentWindowBounds(),ownedContentInFrame(roi,frame) else {
+                      scalar("ARM=\(arm.rawValue) STAGE=UNMEASURED_PRECAPTURE_ACCESS_OWNER_OR_SHARING")
+                      return bad
+                  }
+                  let home=URL(fileURLWithPath:CommandLine.arguments[0]).deletingLastPathComponent()
+                  let fm=FileManager.default
+                  let dir=home.appendingPathComponent("stock-exact-window-private",isDirectory:true)
+                  let png=dir.appendingPathComponent("one-synthetic-window.png")
+                  do { try fm.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700]) }
+                  catch { scalar("ARM=\(arm.rawValue) STAGE=UNMEASURED_PRIVATE_TEMP");return bad }
+                  defer { try? fm.removeItem(at:dir) }
+                  let proc=Process()
+                  proc.executableURL=URL(fileURLWithPath:"/usr/sbin/screencapture")
+                  proc.arguments=["-x","-o","-a","-T0","-tpng","-l\(id)",png.path]
+                  proc.standardInput=FileHandle.nullDevice
+                  proc.standardOutput=FileHandle.nullDevice
+                  proc.standardError=FileHandle.nullDevice
+                  do {
+                      scalar("ARM=\(arm.rawValue) REQUEST_UPTIME_NS=\(DispatchTime.now().uptimeNanoseconds)")
+                      try proc.run()
+                      let deadline=DispatchTime.now().uptimeNanoseconds+6_000_000_000
+                      while proc.isRunning && DispatchTime.now().uptimeNanoseconds<deadline {
+                          try? await Task.sleep(nanoseconds:20_000_000)
+                      }
+                      if proc.isRunning {
+                          proc.terminate()
+                          try? await Task.sleep(nanoseconds:150_000_000)
+                          if proc.isRunning { _=kill(proc.processIdentifier,SIGKILL) }
+                          scalar("ARM=\(arm.rawValue) STAGE=UNMEASURED_STOCK_TIMEOUT")
+                          return bad
+                      }
+                      scalar("ARM=\(arm.rawValue) RETURN_UPTIME_NS=\(DispatchTime.now().uptimeNanoseconds) STOCK_RC=\(proc.terminationStatus)")
+                      guard proc.terminationReason == .exit,proc.terminationStatus==0,
+                            CGPreflightScreenCaptureAccess(),currentWindowBounds()==frame else {
+                          scalar("ARM=\(arm.rawValue) STAGE=UNMEASURED_STOCK_OR_POSTCAPTURE_OWNERSHIP")
+                          return bad
+                      }
+                      let values=try png.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
+                      guard values.isRegularFile==true,values.isSymbolicLink != true,
+                            let size=values.fileSize,(1...7_000_000).contains(size) else {
+                          scalar("ARM=\(arm.rawValue) STAGE=UNMEASURED_STOCK_FILE_SIZE")
+                          return bad
+                      }
+                      let data=try Data(contentsOf:png)
+                      try fm.removeItem(at:png)
+                      guard let source=CGImageSourceCreateWithData(data as CFData,nil),
+                            CGImageSourceGetCount(source)==1,
+                            let props=CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [CFString:Any],
+                            let w=props[kCGImagePropertyPixelWidth] as? Int,let h=props[kCGImagePropertyPixelHeight] as? Int,
+                            stockGeometry(w:w,h:h,frame:frame,content:roi) != nil,
+                            let image=CGImageSourceCreateImageAtIndex(source,0,nil) else {
+                          scalar("ARM=\(arm.rawValue) STAGE=UNMEASURED_STOCK_SHAPE_OR_DECODE")
+                          return bad
+                      }
+                      let result=stockMarkers(image,frame,roi)
+                      pixelReceipt(arm,result)
+                      return Observation(arm:arm,result:result)
+                  } catch {
+                      self.error(arm,"UNMEASURED_STOCK_EXEC_OR_OWNED_PNG",error)
+                      return bad
+                  }
+              }
+              private func measure(_ arm:Arm,_ filter:SCContentFilter) async -> Observation {
+                  guard CGPreflightScreenCaptureAccess() else {
+                      scalar("ARM=\(arm.rawValue) STAGE=UNMEASURED_CAPTURE_ACCESS_LOST")
+                      return Observation(arm:arm,result:nil)
+                  }
+                  guard let frame=currentWindowBounds(), ownedContentInFrame(roi,frame) else {
+                      scalar("ARM=\(arm.rawValue) STAGE=UNMEASURED_PRECAPTURE_OWNER_GEOMETRY_OR_SHARING")
+                      return Observation(arm:arm,result:nil)
+                  }
+                  let config=SCStreamConfiguration()
+                  config.width=640;config.height=480
+                  config.showsCursor=false;config.capturesAudio=false;config.captureMicrophone=false
+                  config.includeChildWindows=false
+                  config.ignoreShadowsSingleWindow=true
+                  do {
+                      scalar("ARM=\(arm.rawValue) REQUEST_UPTIME_NS=\(DispatchTime.now().uptimeNanoseconds)")
+                      let image=try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config)
+                      scalar("ARM=\(arm.rawValue) RETURN_UPTIME_NS=\(DispatchTime.now().uptimeNanoseconds)")
+                      guard currentWindowBounds()==frame else {
+                          scalar("ARM=\(arm.rawValue) STAGE=UNMEASURED_POSTCAPTURE_OWNER_GEOMETRY")
+                          return Observation(arm:arm,result:nil)
+                      }
+                      let result=markerResult(image)
+                      pixelReceipt(arm,result)
+                      return Observation(arm:arm,result:result)
+                  } catch {
+                      self.error(arm,"UNMEASURED_CAPTURE_ERROR",error)
+                      return Observation(arm:arm,result:nil)
+                  }
+              }
+              private func probe() async {
+                  guard exactSourceProcess(pid:pid) else { finish("UNMEASURED_OWNER_EXE",54) }
+                  guard CGPreflightScreenCaptureAccess() else { finish("UNMEASURED_PERMISSION",21) }
+                  scalar("CAPTURE_STAGE=PERMISSION_ALREADY_AVAILABLE")
+                  scalar("CAPTURE_STAGE=WINDOW_QUERY")
+                  var found:SCWindow?
+                  do {
+                      for _ in 0..<10 {
+                          try await Task.sleep(nanoseconds:200_000_000)
+                          let c=try await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:true)
+                          let matches=c.windows.filter{$0.windowID==id && $0.owningApplication?.processID==pid}
+                          if matches.count==1 {
+                              found=matches[0]
+                              break
+                          }
+                      }
+                  } catch { finish("UNMEASURED_WINDOW_QUERY",22,error) }
+                  guard let found else { finish("UNMEASURED_OWNED_WINDOW",23) }
+                  let windowFilter=SCContentFilter(desktopIndependentWindow:found)
+                  let a1=await measure(.a1,windowFilter)
+                  guard positiveNative(a1.result) else {
+                      scalar("STOP=SCK_BASELINE_NOT_QUALIFIED_NO_OTHER_CAPTURE")
+                      summary([a1,Observation(arm:.b,result:nil),Observation(arm:.a2,result:nil)])
+                  }
+                  let b=await stockMeasure()
+                  guard positiveNative(b.result) else {
+                      scalar("STOP=STOCK_EXACT_NOT_QUALIFIED_NO_FURTHER_CAPTURE")
+                      summary([a1,b,Observation(arm:.a2,result:nil)])
+                  }
+                  let a2=await measure(.a2,windowFilter)
+                  summary([a1,b,a2])
+              }
+          }
+          @main
+          private enum Main {
+              @MainActor static func main() {
+                  let args = Array(CommandLine.arguments.dropFirst())
+                  if args == ["inventory"] {
+                      let wk=Bundle(for:WKWebView.self)
+                      func field(_ key:String)->String {
+                          guard let val=wk.object(forInfoDictionaryKey:key) as? String,
+                                val.range(of:#"^[A-Za-z0-9.-]{1,80}$"#,options:.regularExpression) != nil else { return "unknown" }
+                          return val
+                      }
+                      scalar("LOADED_WEBKIT_BUNDLE=\(wk.bundleIdentifier=="com.apple.WebKit" ? "com.apple.WebKit":"UNEXPECTED") SHORT=\(field("CFBundleShortVersionString")) BUILD=\(field("CFBundleVersion"))")
+                      exit(0)
+                  }
+
+                  if args == ["owner"] {
+                      let app = NSApplication.shared
+                      let owner = Owner()
+                      guard app.setActivationPolicy(.regular) else { exit(27) }
+                      app.delegate = owner
+                      withExtendedLifetime(owner) { app.run() }
+                      exit(29)
+                  }
+                  guard #available(macOS 15.2, *),args.count==5,args[0]=="capture",
+                        let pid=pid_t(args[1]),pid>1,pid != getpid(),
+                        let id=CGWindowID(args[2]),id>1,
+                        let x=Int(args[3]),let y=Int(args[4]),(2...16000).contains(x),(2...16000).contains(y)
+                  else { finish("UNMEASURED_BAD_RECEIPT_OR_OS",28) }
+                  scalar("APPKIT_SCK_STAGE=BOOTSTRAP_START")
+                  let app = NSApplication.shared
+                  let capture = Capture(pid:pid,id:id,x:x,y:y)
+                  guard app.setActivationPolicy(.accessory) else { finish("UNMEASURED_CAPTURE_BOOTSTRAP", 39) }
+                  app.delegate = capture
+                  withExtendedLifetime(capture) { app.run() }
+                  finish("UNMEASURED_CAPTURE_LOOP_EXIT", 40)
+              }
+          }
+          SWIFT
+          cat >"$d/driver.py" <<'PY_DRIVER'
+          import os, re, select, subprocess, sys, time
+
+          fixture = sys.argv[1]
+
+          def owner_ready(proc):
+              deadline, buf, total = time.monotonic() + 18, b"", 0
+              fd = proc.stdout.fileno()
+              stages = []
+              while total <= 2048:
+                  if b"\n" not in buf:
+                      wait = deadline - time.monotonic()
+                      if wait <= 0 or not select.select([fd], [], [], wait)[0]:
+                          return None, "UNMEASURED_OWNER_TIMEOUT", 33
+                      chunk = os.read(fd, 256)
+                      if not chunk:
+                          return None, "UNMEASURED_OWNER_EXIT", 34
+                      total += len(chunk)
+                      if total > 2048:
+                          break
+                      buf += chunk
+                      continue
+                  line, buf = buf.split(b"\n", 1)
+                  stage = re.fullmatch(rb"OWNER_STAGE=WEB_(LOCAL_LOAD|DOM_CHECK|DOM_READY_2RAF)", line)
+                  error = re.fullmatch(rb"OWNER_ERROR=(NO_WINDOW_ID|NO_PRIMARY_CONTENT_GEOMETRY|WEB_DOM_TIMEOUT|WEB_DOM_SCRIPT|WEB_NAV_PROVISIONAL|WEB_NAV_COMMITTED|WEB_CONTENT_TERMINATED)( domain=[A-Za-z0-9._-]{1,100} code=-?[0-9]{1,15})?", line)
+                  visibility = re.fullmatch(rb"OWNER_VISIBILITY window_visible=(?:true|false) key=(?:true|false) occlusion_visible=(?:true|false) view_hidden=(?:true|false) dom=(?:visible|hidden|prerender|unknown)",line)
+                  if stage or error or visibility:
+                      print(line.decode("ascii"), flush=True)
+                      if stage:
+                          stages.append(stage[1])
+                      continue
+                  row = re.fullmatch(rb"READY ([1-9][0-9]{0,9}) ([1-9][0-9]{0,9}) ([1-9][0-9]{0,4}) ([1-9][0-9]{0,4}) WEB_DOM_OK", line)
+                  if stages != [b'LOCAL_LOAD', b'DOM_CHECK', b'DOM_READY_2RAF'] or not row or int(row[1]) != proc.pid or not 1 < int(row[2]) <= 0xffffffff:
+                      break
+                  return [row[i].decode("ascii") for i in (1,2,3,4)], "OWNER_WEB_DOM_READY", 0
+              return None, "UNMEASURED_OWNER_RECEIPT", 35
+
+          def internal_wk_once(proc):
+              # This is an independent software readback, not an external result or repair.
+              print("SOFTWARE_DIAGNOSTIC=AFTER_QUALIFIED_EXTERNAL_ONLY",flush=True)
+              try:
+                  if os.write(proc.stdin.fileno(),b"SNAPSHOT\n")!=len(b"SNAPSHOT\n"):
+                      return "UNMEASURED_PIPE"
+              except OSError:
+                  return "UNMEASURED_PIPE"
+              deadline, buf,total = time.monotonic()+8,b"",0
+              stages=[]
+              outcome=None
+              fd=proc.stdout.fileno()
+              while total<=1536:
+                  if b"\n" not in buf:
+                      wait=deadline-time.monotonic()
+                      if wait<=0 or not select.select([fd],[],[],wait)[0]:
+                          return "UNMEASURED_TIMEOUT"
+                      chunk=os.read(fd,256)
+                      if not chunk:
+                          return "UNMEASURED_OWNER_EXIT"
+                      total+=len(chunk)
+                      if total>1536: break
+                      buf+=chunk
+                      continue
+                  line,buf=buf.split(b"\n",1)
+                  stage=re.fullmatch(rb"INTERNAL_STAGE=(WK_REQUEST|COMPLETE)",line)
+                  result=re.fullmatch(rb"INTERNAL_WK_RESULT=(PASS|MARKER_MISMATCH|UNMEASURED_(NO_IMAGE|DIMENSIONS_OR_BITMAP|REQUEST_ERROR))",line)
+                  detail=re.fullmatch(rb"INTERNAL_WK_(?:DIMENSIONS=[0-9]{1,5}x[0-9]{1,5}|MARKERS_TOP=[0-9],[0-9],[0-9],[0-9] BOTTOM=[0-9],[0-9],[0-9],[0-9])|INTERNAL_ERROR=WK_REQUEST domain=[A-Za-z0-9._-]{1,100} code=-?[0-9]{1,15}",line)
+                  if not (stage or result or detail): break
+                  print(line.decode("ascii"),flush=True)
+                  if result:
+                      if outcome: break
+                      outcome=result[1].decode()
+                  if stage:
+                      stages.append(stage[1])
+                      if stage[1]==b"COMPLETE":
+                          return outcome if stages==[b"WK_REQUEST",b"COMPLETE"] and outcome else "UNMEASURED_RECEIPT"
+              return "UNMEASURED_RECEIPT"
+
+
+          def run():
+              print("ORDER=A_SCK_WINDOW_B_STOCK_EXACT_A_SCK_WINDOW NO_SOFTWARE_SNAPSHOT_BEFORE_EXTERNAL=1 NO_REAL_DESKTOP=1 NO_IMAGE_ARTIFACTS=1", flush=True)
+              try:
+                  proc=subprocess.Popen([fixture,"owner"],stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+              except OSError:
+                  print("RESULT=UNMEASURED_OWNER_START",flush=True)
+                  return 32
+              try:
+                  receipt,status,rc=owner_ready(proc)
+                  print(f"OWNER_RESULT={status}",flush=True)
+                  if rc: return rc
+                  if proc.poll() is not None: return 34
+                  try:
+                      observed=subprocess.run([fixture,"capture",*receipt],stdin=subprocess.DEVNULL,
+                                              stderr=subprocess.DEVNULL,timeout=24,check=False)
+                  except subprocess.TimeoutExpired:
+                      print("RESULT=UNMEASURED_CAPTURE_TIMEOUT",flush=True)
+                      return 36
+                  except OSError:
+                      print("RESULT=UNMEASURED_CAPTURE_START",flush=True)
+                      return 37
+                  if proc.poll() is not None:
+                      print("FINAL_QUALIFICATION=UNMEASURED_OWNER_EXITED",flush=True)
+                      return 38
+                  print(f"FINAL_QUALIFICATION=OWNER_STILL_LIVE CAPTURE_PROCESS_RC={observed.returncode}",flush=True)
+                  if observed.returncode in (0,24):
+                      print(f"SOFTWARE_DIAGNOSTIC_WK_RESULT={internal_wk_once(proc)}",flush=True)
+                  return observed.returncode
+              finally:
+                  proc.stdin.close()
+                  proc.stdout.close()
+                  if proc.poll() is None:
+                      try:
+                          proc.terminate()
+                          proc.wait(timeout=2)
+                      except ProcessLookupError: pass
+                      except subprocess.TimeoutExpired: proc.kill()
+                  proc.wait()
+
+          if __name__ == "__main__":
+              sys.exit(run())
+          PY_DRIVER
+          cat >"$d/payload.py" <<'PY_PAYLOAD'
+          import hashlib,io,os,re,stat,sys,tarfile
+          from pathlib import Path
+          LIMIT=4_000_000
+          SHA=re.compile(r"^[0-9a-f]{64}$")
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def pack(binary,archive):
+              if not binary.is_file() or binary.is_symlink():raise ValueError("Expected regular executable")
+              raw=binary.read_bytes()
+              if not 1<=len(raw)<=LIMIT:raise ValueError("Executable size invalid")
+              info=tarfile.TarInfo("fixture")
+              info.size=len(raw);info.mode=0o700;info.uid=0;info.gid=0;info.uname="";info.gname="";info.mtime=0
+              with tarfile.open(archive,"w",format=tarfile.USTAR_FORMAT) as t:t.addfile(info,io.BytesIO(raw))
+              with archive.open("rb") as f: tar=f.read()
+              print(f"TAR_SHA={sha(tar)} BIN_SHA={sha(raw)} BIN_BYTES={len(raw)}")
+          def extract(archive,dest,expected_tar,expected_binary,expected_size):
+              if not SHA.fullmatch(expected_tar) or not SHA.fullmatch(expected_binary):raise ValueError("Invalid expected digest")
+              if not archive.is_file() or archive.is_symlink() or not 1<=archive.stat().st_size<=LIMIT+32768:
+                  raise ValueError("Invalid archive file")
+              if not 1<=expected_size<=LIMIT:raise ValueError("Invalid expected executable size")
+              raw=archive.read_bytes()
+              if sha(raw)!=expected_tar:raise ValueError("Tar digest mismatch")
+              with tarfile.open(fileobj=io.BytesIO(raw),mode="r:") as t:
+                  entries=t.getmembers()
+                  if len(entries)!=1:raise ValueError("Tar must contain exactly one file")
+                  m=entries[0]
+                  if m.name!="fixture" or not m.isfile() or m.size!=expected_size or m.mode!=0o700:
+                      raise ValueError("Invalid executable tar entry")
+                  content=t.extractfile(m).read()
+              if len(content)!=expected_size or sha(content)!=expected_binary:raise ValueError("Executable digest mismatch")
+              with dest.open("xb") as out:out.write(content)
+              os.chmod(dest,0o700)
+              try:
+                  if sha(dest.read_bytes())!=expected_binary:raise ValueError("Materialized executable digest mismatch")
+              except Exception:
+                  dest.unlink(missing_ok=True)
+                  raise
+              print(f"TAR_SHA_VERIFIED={expected_tar} BIN_SHA_VERIFIED={expected_binary} BIN_BYTES_VERIFIED={expected_size}")
+          def main():
+              if len(sys.argv)==4 and sys.argv[1]=="pack":pack(Path(sys.argv[2]),Path(sys.argv[3]));return
+              if len(sys.argv)==7 and sys.argv[1]=="extract":
+                  extract(Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4],sys.argv[5],int(sys.argv[6]));return
+              raise ValueError("unexpected payload command")
+          if __name__=="__main__":main()
+          PY_PAYLOAD
+          xcrun swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos14.0 -sdk "$sdk" "$d/fixture.swift" -o "$d/fixture"
+          file "$d/fixture" | grep -E 'Mach-O 64-bit executable arm64'
+          /usr/bin/codesign --verify --strict "$d/fixture"
+          owner_build="$(xcrun vtool -show-build "$d/fixture")"
+          printf '%s\n' "$owner_build"
+          printf '%s\n' "$owner_build" | grep -E '^[ ]*minos 14\.0$'
+          printf '%s\n' "$owner_build" | grep -E '^[ ]*sdk 27\.0$'
+          otool -L "$d/fixture"
+          python3 "$d/payload.py" pack "$d/fixture" "$d/fixture.tar"
+          tar_sha="$(shasum -a256 "$d/fixture.tar" | awk '{print $1}')"
+          bin_sha="$(shasum -a256 "$d/fixture" | awk '{print $1}')"
+          bin_bytes="$(wc -c <"$d/fixture" | tr -d '[:space:]')"
+          driver_sha="$(shasum -a256 "$d/driver.py" | awk '{print $1}')"
+          printf 'tar-sha=%s\nbinary-sha=%s\nbinary-size=%s\ndriver-sha=%s\n' "$tar_sha" "$bin_sha" "$bin_bytes" "$driver_sha" >>"$GITHUB_OUTPUT"
+      - name: Observe exact synthetic window on macOS 27
+        id: observe
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d="$RUNNER_TEMP/crw36-runtime-parity"
+          "$d/fixture" inventory
+          probe_rc=0
+          set +e
+          set -o pipefail
+          python3 "$d/driver.py" "$d/fixture" | tee "$d/probe.log"
+          probe_rc=${PIPESTATUS[0]}
+          set -e
+          printf 'SYNTHETIC_CAPTURE_PROCESS_RC=%s NOT_CRW_ACCEPTANCE=1\n' "$probe_rc"
+          case "$probe_rc" in 0|24) ;; *) echo 'UNMEASURED_AT_LEAST_ONE_CAPTURE'; exit 43 ;; esac
+          comparison="$(sed -n 's/^COMPARISON=//p' "$d/probe.log")"
+          case "$comparison" in
+            BOTH_INTERFACES_PASS|WK_MISSING_IN_BOTH_QUALIFIED_INTERFACES|STOCK_EXACT_WK_VISIBLE_WHILE_SCK_MISSES|SCK_WK_VISIBLE_WHILE_STOCK_EXACT_MISSES|UNSTABLE_A_BRACKETS) ;;
+            *) echo 'UNMEASURED_COMPARISON_RECEIPT'; exit 43 ;;
+          esac
+          printf 'comparison=%s\n' "$comparison" >>"$GITHUB_OUTPUT"
+      - name: Transfer the qualified synthetic executable tar for one day
+        id: transfer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crw36-synthetic-mach-o-only
+          path: ${{ runner.temp }}/crw36-runtime-parity/fixture.tar
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+          overwrite: false
+          include-hidden-files: false
+  macos26:
+    needs: xcode27
+    if: >-
+      github.repository == 'danvilig/codex-remote-web' &&
+      github.ref == 'refs/heads/codex/crw36-xcode27-wk-runtime-parity' &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      github.run_attempt == '1' && needs.xcode27.result == 'success'
+    runs-on: macos-26
+    timeout-minutes: 5
+    steps:
+      - name: Verify this is the standard ARM64 macOS 26 runner
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ needs.xcode27.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ needs.xcode27.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          umask 077
+          sw_vers
+          printf 'RUNNER_ARCH=%s RUNNER_ENVIRONMENT=%s IMAGE_OS=%s IMAGE_VERSION=%s\n' "$(uname -m)" "$RUNNER_ENVIRONMENT" "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          test "$(uname -m)" = arm64
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          case "$(sw_vers -productVersion)" in 26.*) ;; *) echo 'UNMEASURED_NOT_MACOS26'; exit 30 ;; esac
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]{0,19}$ ]]
+          [[ "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          printf 'WORKFLOW_ARTIFACT_ID=%s ARCHIVE_DIGEST=%s\n' "$ARTIFACT_ID" "$ARTIFACT_DIGEST"
+          d="$RUNNER_TEMP/crw36-runtime-parity"
+          mkdir -m 700 "$d"
+          mkdir -m 700 "$d/exchange"
+          xcode-select -p
+          xcodebuild -version
+          printf 'LOCAL_SDK_INVENTORY_ONLY='
+          xcrun --sdk macosx --show-sdk-version
+      - name: Download exactly the artifact ID from the same workflow run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.xcode27.outputs.artifact-id }}
+          path: ${{ runner.temp }}/crw36-runtime-parity/exchange
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Verify both hashes and run the same binary without compiling or signing
+        shell: bash
+        env:
+          EXPECT_TAR: ${{ needs.xcode27.outputs.tar-sha }}
+          EXPECT_BIN: ${{ needs.xcode27.outputs.binary-sha }}
+          EXPECT_BYTES: ${{ needs.xcode27.outputs.binary-size }}
+          EXPECT_DRIVER: ${{ needs.xcode27.outputs.driver-sha }}
+          CAPTURE_27: ${{ needs.xcode27.outputs.probe27 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d="$RUNNER_TEMP/crw36-runtime-parity"
+          count="$(find "$d/exchange" -mindepth 1 -maxdepth 1 -print | wc -l | tr -d '[:space:]')"
+          test "$count" = 1
+          test -f "$d/exchange/fixture.tar" && test ! -L "$d/exchange/fixture.tar"
+          cat >"$d/payload.py" <<'PY_PAYLOAD'
+          import hashlib,io,os,re,stat,sys,tarfile
+          from pathlib import Path
+          LIMIT=4_000_000
+          SHA=re.compile(r"^[0-9a-f]{64}$")
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def pack(binary,archive):
+              if not binary.is_file() or binary.is_symlink():raise ValueError("Expected regular executable")
+              raw=binary.read_bytes()
+              if not 1<=len(raw)<=LIMIT:raise ValueError("Executable size invalid")
+              info=tarfile.TarInfo("fixture")
+              info.size=len(raw);info.mode=0o700;info.uid=0;info.gid=0;info.uname="";info.gname="";info.mtime=0
+              with tarfile.open(archive,"w",format=tarfile.USTAR_FORMAT) as t:t.addfile(info,io.BytesIO(raw))
+              with archive.open("rb") as f: tar=f.read()
+              print(f"TAR_SHA={sha(tar)} BIN_SHA={sha(raw)} BIN_BYTES={len(raw)}")
+          def extract(archive,dest,expected_tar,expected_binary,expected_size):
+              if not SHA.fullmatch(expected_tar) or not SHA.fullmatch(expected_binary):raise ValueError("Invalid expected digest")
+              if not archive.is_file() or archive.is_symlink() or not 1<=archive.stat().st_size<=LIMIT+32768:
+                  raise ValueError("Invalid archive file")
+              if not 1<=expected_size<=LIMIT:raise ValueError("Invalid expected executable size")
+              raw=archive.read_bytes()
+              if sha(raw)!=expected_tar:raise ValueError("Tar digest mismatch")
+              with tarfile.open(fileobj=io.BytesIO(raw),mode="r:") as t:
+                  entries=t.getmembers()
+                  if len(entries)!=1:raise ValueError("Tar must contain exactly one file")
+                  m=entries[0]
+                  if m.name!="fixture" or not m.isfile() or m.size!=expected_size or m.mode!=0o700:
+                      raise ValueError("Invalid executable tar entry")
+                  content=t.extractfile(m).read()
+              if len(content)!=expected_size or sha(content)!=expected_binary:raise ValueError("Executable digest mismatch")
+              with dest.open("xb") as out:out.write(content)
+              os.chmod(dest,0o700)
+              try:
+                  if sha(dest.read_bytes())!=expected_binary:raise ValueError("Materialized executable digest mismatch")
+              except Exception:
+                  dest.unlink(missing_ok=True)
+                  raise
+              print(f"TAR_SHA_VERIFIED={expected_tar} BIN_SHA_VERIFIED={expected_binary} BIN_BYTES_VERIFIED={expected_size}")
+          def main():
+              if len(sys.argv)==4 and sys.argv[1]=="pack":pack(Path(sys.argv[2]),Path(sys.argv[3]));return
+              if len(sys.argv)==7 and sys.argv[1]=="extract":
+                  extract(Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4],sys.argv[5],int(sys.argv[6]));return
+              raise ValueError("unexpected payload command")
+          if __name__=="__main__":main()
+          PY_PAYLOAD
+          python3 "$d/payload.py" extract "$d/exchange/fixture.tar" "$d/fixture" "$EXPECT_TAR" "$EXPECT_BIN" "$EXPECT_BYTES"
+          file "$d/fixture" | grep -E 'Mach-O 64-bit executable arm64'
+          /usr/bin/codesign --verify --strict "$d/fixture"
+          owner_build="$(xcrun vtool -show-build "$d/fixture")"
+          printf '%s\n' "$owner_build"
+          printf '%s\n' "$owner_build" | grep -E '^[ ]*minos 14\.0$'
+          printf '%s\n' "$owner_build" | grep -E '^[ ]*sdk 27\.0$'
+          otool -L "$d/fixture"
+          cat >"$d/driver.py" <<'PY_DRIVER'
+          import os, re, select, subprocess, sys, time
+
+          fixture = sys.argv[1]
+
+          def owner_ready(proc):
+              deadline, buf, total = time.monotonic() + 18, b"", 0
+              fd = proc.stdout.fileno()
+              stages = []
+              while total <= 2048:
+                  if b"\n" not in buf:
+                      wait = deadline - time.monotonic()
+                      if wait <= 0 or not select.select([fd], [], [], wait)[0]:
+                          return None, "UNMEASURED_OWNER_TIMEOUT", 33
+                      chunk = os.read(fd, 256)
+                      if not chunk:
+                          return None, "UNMEASURED_OWNER_EXIT", 34
+                      total += len(chunk)
+                      if total > 2048:
+                          break
+                      buf += chunk
+                      continue
+                  line, buf = buf.split(b"\n", 1)
+                  stage = re.fullmatch(rb"OWNER_STAGE=WEB_(LOCAL_LOAD|DOM_CHECK|DOM_READY_2RAF)", line)
+                  error = re.fullmatch(rb"OWNER_ERROR=(NO_WINDOW_ID|NO_PRIMARY_CONTENT_GEOMETRY|WEB_DOM_TIMEOUT|WEB_DOM_SCRIPT|WEB_NAV_PROVISIONAL|WEB_NAV_COMMITTED|WEB_CONTENT_TERMINATED)( domain=[A-Za-z0-9._-]{1,100} code=-?[0-9]{1,15})?", line)
+                  visibility = re.fullmatch(rb"OWNER_VISIBILITY window_visible=(?:true|false) key=(?:true|false) occlusion_visible=(?:true|false) view_hidden=(?:true|false) dom=(?:visible|hidden|prerender|unknown)",line)
+                  if stage or error or visibility:
+                      print(line.decode("ascii"), flush=True)
+                      if stage:
+                          stages.append(stage[1])
+                      continue
+                  row = re.fullmatch(rb"READY ([1-9][0-9]{0,9}) ([1-9][0-9]{0,9}) ([1-9][0-9]{0,4}) ([1-9][0-9]{0,4}) WEB_DOM_OK", line)
+                  if stages != [b'LOCAL_LOAD', b'DOM_CHECK', b'DOM_READY_2RAF'] or not row or int(row[1]) != proc.pid or not 1 < int(row[2]) <= 0xffffffff:
+                      break
+                  return [row[i].decode("ascii") for i in (1,2,3,4)], "OWNER_WEB_DOM_READY", 0
+              return None, "UNMEASURED_OWNER_RECEIPT", 35
+
+          def internal_wk_once(proc):
+              # This is an independent software readback, not an external result or repair.
+              print("SOFTWARE_DIAGNOSTIC=AFTER_QUALIFIED_EXTERNAL_ONLY",flush=True)
+              try:
+                  if os.write(proc.stdin.fileno(),b"SNAPSHOT\n")!=len(b"SNAPSHOT\n"):
+                      return "UNMEASURED_PIPE"
+              except OSError:
+                  return "UNMEASURED_PIPE"
+              deadline, buf,total = time.monotonic()+8,b"",0
+              stages=[]
+              outcome=None
+              fd=proc.stdout.fileno()
+              while total<=1536:
+                  if b"\n" not in buf:
+                      wait=deadline-time.monotonic()
+                      if wait<=0 or not select.select([fd],[],[],wait)[0]:
+                          return "UNMEASURED_TIMEOUT"
+                      chunk=os.read(fd,256)
+                      if not chunk:
+                          return "UNMEASURED_OWNER_EXIT"
+                      total+=len(chunk)
+                      if total>1536: break
+                      buf+=chunk
+                      continue
+                  line,buf=buf.split(b"\n",1)
+                  stage=re.fullmatch(rb"INTERNAL_STAGE=(WK_REQUEST|COMPLETE)",line)
+                  result=re.fullmatch(rb"INTERNAL_WK_RESULT=(PASS|MARKER_MISMATCH|UNMEASURED_(NO_IMAGE|DIMENSIONS_OR_BITMAP|REQUEST_ERROR))",line)
+                  detail=re.fullmatch(rb"INTERNAL_WK_(?:DIMENSIONS=[0-9]{1,5}x[0-9]{1,5}|MARKERS_TOP=[0-9],[0-9],[0-9],[0-9] BOTTOM=[0-9],[0-9],[0-9],[0-9])|INTERNAL_ERROR=WK_REQUEST domain=[A-Za-z0-9._-]{1,100} code=-?[0-9]{1,15}",line)
+                  if not (stage or result or detail): break
+                  print(line.decode("ascii"),flush=True)
+                  if result:
+                      if outcome: break
+                      outcome=result[1].decode()
+                  if stage:
+                      stages.append(stage[1])
+                      if stage[1]==b"COMPLETE":
+                          return outcome if stages==[b"WK_REQUEST",b"COMPLETE"] and outcome else "UNMEASURED_RECEIPT"
+              return "UNMEASURED_RECEIPT"
+
+
+          def run():
+              print("ORDER=A_SCK_WINDOW_B_STOCK_EXACT_A_SCK_WINDOW NO_SOFTWARE_SNAPSHOT_BEFORE_EXTERNAL=1 NO_REAL_DESKTOP=1 NO_IMAGE_ARTIFACTS=1", flush=True)
+              try:
+                  proc=subprocess.Popen([fixture,"owner"],stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+              except OSError:
+                  print("RESULT=UNMEASURED_OWNER_START",flush=True)
+                  return 32
+              try:
+                  receipt,status,rc=owner_ready(proc)
+                  print(f"OWNER_RESULT={status}",flush=True)
+                  if rc: return rc
+                  if proc.poll() is not None: return 34
+                  try:
+                      observed=subprocess.run([fixture,"capture",*receipt],stdin=subprocess.DEVNULL,
+                                              stderr=subprocess.DEVNULL,timeout=24,check=False)
+                  except subprocess.TimeoutExpired:
+                      print("RESULT=UNMEASURED_CAPTURE_TIMEOUT",flush=True)
+                      return 36
+                  except OSError:
+                      print("RESULT=UNMEASURED_CAPTURE_START",flush=True)
+                      return 37
+                  if proc.poll() is not None:
+                      print("FINAL_QUALIFICATION=UNMEASURED_OWNER_EXITED",flush=True)
+                      return 38
+                  print(f"FINAL_QUALIFICATION=OWNER_STILL_LIVE CAPTURE_PROCESS_RC={observed.returncode}",flush=True)
+                  if observed.returncode in (0,24):
+                      print(f"SOFTWARE_DIAGNOSTIC_WK_RESULT={internal_wk_once(proc)}",flush=True)
+                  return observed.returncode
+              finally:
+                  proc.stdin.close()
+                  proc.stdout.close()
+                  if proc.poll() is None:
+                      try:
+                          proc.terminate()
+                          proc.wait(timeout=2)
+                      except ProcessLookupError: pass
+                      except subprocess.TimeoutExpired: proc.kill()
+                  proc.wait()
+
+          if __name__ == "__main__":
+              sys.exit(run())
+          PY_DRIVER
+          [[ "$EXPECT_DRIVER" =~ ^[0-9a-f]{64}$ ]]
+          test "$(shasum -a256 "$d/driver.py" | awk '{print $1}')" = "$EXPECT_DRIVER"
+          printf 'MATCHED_DRIVER_SHA=%s\n' "$EXPECT_DRIVER"
+          "$d/fixture" inventory
+          probe_rc=0
+          set +e
+          set -o pipefail
+          python3 "$d/driver.py" "$d/fixture" | tee "$d/probe.log"
+          probe_rc=${PIPESTATUS[0]}
+          set -e
+          printf 'SYNTHETIC_CAPTURE_PROCESS_RC=%s NOT_CRW_ACCEPTANCE=1\n' "$probe_rc"
+          case "$probe_rc" in 0|24) ;; *) echo 'UNMEASURED_AT_LEAST_ONE_CAPTURE'; exit 43 ;; esac
+          comparison="$(sed -n 's/^COMPARISON=//p' "$d/probe.log")"
+          case "$comparison" in
+            BOTH_INTERFACES_PASS|WK_MISSING_IN_BOTH_QUALIFIED_INTERFACES|STOCK_EXACT_WK_VISIBLE_WHILE_SCK_MISSES|SCK_WK_VISIBLE_WHILE_STOCK_EXACT_MISSES|UNSTABLE_A_BRACKETS) ;;
+            *) echo 'UNMEASURED_COMPARISON_RECEIPT'; exit 43 ;;
+          esac
+          case "$CAPTURE_27" in
+            BOTH_INTERFACES_PASS|WK_MISSING_IN_BOTH_QUALIFIED_INTERFACES|STOCK_EXACT_WK_VISIBLE_WHILE_SCK_MISSES|SCK_WK_VISIBLE_WHILE_STOCK_EXACT_MISSES|UNSTABLE_A_BRACKETS) ;;
+            *) echo 'UNMEASURED_PRODUCER_RECEIPT'; exit 43 ;;
+          esac
+          printf 'MATCHED_BINARY_COMPARISON MACOS27=%s MACOS26=%s\n' "$CAPTURE_27" "$comparison"

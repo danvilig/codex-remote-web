@@ -1,0 +1,300 @@
+name: CRW 36 independent AppKit SCK positive control
+on:
+  push:
+    branches: ['codex/crw36-xcode27-appkit-sck-control']
+permissions: {}
+jobs:
+  appkit-sck:
+    if: >-
+      github.repository == 'danvilig/codex-remote-web' &&
+      github.ref == 'refs/heads/codex/crw36-xcode27-appkit-sck-control' &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      github.run_attempt == '1'
+    runs-on: xcode-27
+    timeout-minutes: 8
+    steps:
+      - name: One external synthetic-window probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          printf 'ImageOS=%s ImageVersion=%s\n' "$(printenv ImageOS || true)" "$(printenv ImageVersion || true)"
+          test "$(uname -m)" = arm64
+          test "$(printenv RUNNER_ENVIRONMENT)" = github-hosted
+          case "$(sw_vers -productVersion)" in 27.*) ;; *) exit 30 ;; esac
+          d="$(mktemp -d "$RUNNER_TEMP/appkit-sck.XXXXXXXX")"
+          trap 'rm -rf "$d"' EXIT
+          cat >"$d/fixture.swift" <<'SWIFT'
+          import AppKit
+          import CoreGraphics
+          import Darwin
+          import Foundation
+          import ScreenCaptureKit
+          
+          private let palette = [[245,20,22], [18,230,36], [24,40,245], [243,221,22]]
+          
+          private final class MarkerView: NSView {
+              override var isFlipped: Bool { true }
+              override func draw(_ dirty: NSRect) {
+                  let w = bounds.width / 2, h = bounds.height / 2
+                  for (i, rgb) in palette.enumerated() {
+                      NSColor(srgbRed: CGFloat(rgb[0])/255, green: CGFloat(rgb[1])/255,
+                              blue: CGFloat(rgb[2])/255, alpha: 1).setFill()
+                      NSBezierPath(rect: NSRect(x: CGFloat(i%2)*w, y: CGFloat(i/2)*h,
+                                                width: w, height: h)).fill()
+                  }
+              }
+          }
+          
+          private func scalar(_ line: String) {
+              FileHandle.standardOutput.write(Data((line + "\n").utf8))
+          }
+          
+          private func finish(_ stage: String, _ code: Int32, _ error: (any Error)? = nil) -> Never {
+              if let error {
+                  let e = error as NSError
+                  let domain = e.domain.range(of: #"^[A-Za-z0-9._-]{1,100}$"#,
+                                              options: .regularExpression) == nil ? "redacted" : e.domain
+                  scalar("APPKIT_SCK_RESULT=\(stage) domain=\(domain) code=\(e.code)")
+              } else {
+                  scalar("APPKIT_SCK_RESULT=\(stage)")
+              }
+              exit(code)
+          }
+          
+          private enum MarkerResult { case match, mismatch, invalidImage }
+          
+          private func markerResult(_ image: CGImage) -> MarkerResult {
+              let w = image.width, h = image.height
+              guard w == 640, h == 480,
+                    let space = CGColorSpace(name: CGColorSpace.sRGB),
+                    let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+                      bytesPerRow: w*4, space: space, bitmapInfo:
+                      CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
+                    let data = ctx.data?.assumingMemoryBound(to: UInt8.self)
+              else { return .invalidImage }
+              ctx.setBlendMode(.copy)
+              ctx.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h)))
+              func matches(_ order: [Int]) -> Bool {
+                  for i in 0..<4 {
+                      let rgb = palette[order[i]], x0 = (i%2 == 0 ? 25 : 75), y0 = (i/2 == 0 ? 25 : 75)
+                      var hits = 0
+                      for dy in [-4,0,4] {
+                          for dx in [-4,0,4] {
+                              let n = ((y0+dy)*h/100*w + (x0+dx)*w/100)*4
+                              if data[n+3] >= 245 && (0..<3).allSatisfy({ abs(Int(data[n+$0])-rgb[$0]) <= 40 }) {
+                                  hits += 1
+                              }
+                          }
+                      }
+                      if hits < 8 { return false }
+                  }
+                  return true
+              }
+              // Account for the bitmap row orientation, not arbitrary color permutations.
+              return matches([0,1,2,3]) || matches([2,3,0,1]) ? .match : .mismatch
+          }
+          
+          @MainActor
+          private final class Owner: NSObject, NSApplicationDelegate {
+              private var window: NSWindow?
+              func applicationDidFinishLaunching(_ notification: Notification) {
+                  let rect = NSRect(x: 0, y: 0, width: 640, height: 480)
+                  let owned = NSWindow(contentRect: rect, styleMask: [.titled, .closable],
+                                       backing: .buffered, defer: false)
+                  owned.title = "Synthetic AppKit marker"
+                  owned.hasShadow = false
+                  owned.isOpaque = true
+                  owned.contentView = MarkerView(frame: rect)
+                  window = owned
+                  owned.center()
+                  owned.makeKeyAndOrderFront(nil)
+                  NSApplication.shared.activate()
+                  owned.displayIfNeeded()
+                  guard let id = CGWindowID(exactly: owned.windowNumber), id > 1 else { exit(29) }
+                  scalar("READY \(getpid()) \(id)")
+              }
+          }
+          
+          @MainActor
+          private final class Capture: NSObject, NSApplicationDelegate {
+              let pid: pid_t
+              let id: CGWindowID
+              init(pid: pid_t, id: CGWindowID) {
+                  self.pid = pid
+                  self.id = id
+                  super.init()
+              }
+              func applicationDidFinishLaunching(_ notification: Notification) {
+                  scalar("APPKIT_SCK_STAGE=BOOTSTRAP_READY")
+                  Task {
+                      await probe()
+                  }
+              }
+              private func probe() async {
+                  scalar("APPKIT_SCK_STAGE=PERMISSION_CHECK")
+                  guard CGPreflightScreenCaptureAccess() else { finish("UNMEASURED_PERMISSION", 21) }
+                  scalar("APPKIT_SCK_STAGE=WINDOW_QUERY")
+                  var match: SCWindow?
+                  do {
+                      for _ in 0..<10 {
+                          try await Task.sleep(nanoseconds: 200_000_000)
+                          let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                          let same = content.windows.filter { $0.windowID == id &&
+                              $0.owningApplication?.processID == pid }
+                          if same.count == 1 { match = same[0]; break }
+                      }
+                  } catch { finish("UNMEASURED_WINDOW_QUERY", 22, error) }
+                  guard let match else { finish("UNMEASURED_OWNED_WINDOW", 23) }
+                  scalar("APPKIT_SCK_STAGE=CAPTURE_IMAGE")
+                  let config = SCStreamConfiguration()
+                  config.width = 640
+                  config.height = 480
+                  config.showsCursor = false
+                  config.ignoreShadowsSingleWindow = true
+                  do {
+                      let image = try await SCScreenshotManager.captureImage(
+                          contentFilter: SCContentFilter(desktopIndependentWindow: match),
+                          configuration: config)
+                      switch markerResult(image) {
+                      case .match: finish("PASS", 0)
+                      case .mismatch: finish("MARKER_MISMATCH", 24)
+                      case .invalidImage: finish("UNMEASURED_IMAGE_SHAPE", 26)
+                      }
+                  } catch { finish("UNMEASURED_CAPTURE_ERROR", 25, error) }
+              }
+          }
+          
+          @main
+          private enum Main {
+              @MainActor static func main() {
+                  let args = Array(CommandLine.arguments.dropFirst())
+                  if args == ["owner"] {
+                      let app = NSApplication.shared
+                      let owner = Owner()
+                      guard app.setActivationPolicy(.regular) else { exit(27) }
+                      app.delegate = owner
+                      withExtendedLifetime(owner) { app.run() }
+                      exit(29)
+                  }
+                  guard args.count == 3, args[0] == "capture",
+                        let pid = pid_t(args[1]), pid > 1, pid != getpid(),
+                        let id = CGWindowID(args[2]), id > 1 else {
+                      finish("UNMEASURED_BAD_RECEIPT", 28)
+                  }
+                  scalar("APPKIT_SCK_STAGE=BOOTSTRAP_START")
+                  let app = NSApplication.shared
+                  let capture = Capture(pid: pid, id: id)
+                  guard app.setActivationPolicy(.accessory) else { finish("UNMEASURED_CAPTURE_BOOTSTRAP", 39) }
+                  app.delegate = capture
+                  withExtendedLifetime(capture) { app.run() }
+                  finish("UNMEASURED_CAPTURE_LOOP_EXIT", 40)
+              }
+          }
+          SWIFT
+          build_arm() {
+            local name="$1" sdk="$2" bin="$d/fixture-$1"
+            printf 'BUILD_TOOLCHAIN=%s\n' "$name"
+            xcode-select -p
+            xcodebuild -version
+            xcrun swiftc --version
+            xcrun --sdk "$sdk" --show-sdk-version
+            xcrun --sdk "$sdk" --show-sdk-path
+            xcrun swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos14.0 \
+              -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" "$d/fixture.swift" -o "$bin"
+            xcrun vtool -show-build "$bin"
+          }
+          set +e
+          (
+            set -e
+            unset DEVELOPER_DIR SDKROOT TOOLCHAINS MACOSX_DEPLOYMENT_TARGET
+            build_arm default macosx
+          )
+          default_build=$?
+          (
+            set -e
+            unset SDKROOT TOOLCHAINS MACOSX_DEPLOYMENT_TARGET
+            export DEVELOPER_DIR=/Applications/Xcode_27.3.app/Contents/Developer
+            test -d "$DEVELOPER_DIR"
+            test "$(xcrun --sdk macosx27.3 --show-sdk-version)" = 27.3
+            build_arm explicit27.3 macosx27.3
+          )
+          explicit_build=$?
+          set -e
+          printf 'default_build_rc=%s explicit27.3_build_rc=%s\n' "$default_build" "$explicit_build"
+          if test "$default_build" -ne 0; then
+            printf 'PROBE_RESULT=UNMEASURED_DEFAULT_BUILD\n'
+            exit 31
+          fi
+          python3 - "$d/fixture-default" "$d/fixture-explicit27.3" "$explicit_build" <<'PY'
+          import os, re, select, subprocess, sys, time
+          
+          default, explicit, explicit_build = sys.argv[1:]
+          
+          def run(owner_label, capture_label):
+              print(f"OWNER_TOOLCHAIN={owner_label} CAPTURE_TOOLCHAIN={capture_label}", flush=True)
+              if "explicit27.3" in (owner_label, capture_label) and explicit_build != "0":
+                  print("PROBE_RESULT=UNMEASURED_EXPLICIT_BUILD", flush=True)
+                  return 31
+              owner = default if owner_label == "default" else explicit
+              capture = default if capture_label == "default" else explicit
+              try:
+                  proc = subprocess.Popen([owner, "owner"], stdin=subprocess.DEVNULL,
+                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+              except OSError:
+                  print("PROBE_RESULT=UNMEASURED_OWNER_START", flush=True)
+                  return 32
+              try:
+                  deadline, buf = time.monotonic() + 10, b""
+                  fd = proc.stdout.fileno()
+                  while b"\n" not in buf and len(buf) < 128:
+                      wait = deadline - time.monotonic()
+                      if wait <= 0 or not select.select([fd], [], [], wait)[0]:
+                          print("PROBE_RESULT=UNMEASURED_OWNER_TIMEOUT", flush=True)
+                          return 33
+                      chunk = os.read(fd, 128 - len(buf))
+                      if not chunk:
+                          print(f"PROBE_RESULT=UNMEASURED_OWNER_EXIT rc={proc.poll()}", flush=True)
+                          return 34
+                      buf += chunk
+                  row = re.fullmatch(rb"READY ([1-9][0-9]{0,9}) ([1-9][0-9]{0,9})\n", buf)
+                  if not row or int(row[1]) != proc.pid or not 1 < int(row[2]) <= 0xffffffff:
+                      print("PROBE_RESULT=UNMEASURED_OWNER_RECEIPT", flush=True)
+                      return 35
+                  if proc.poll() is not None:
+                      print(f"PROBE_RESULT=UNMEASURED_OWNER_EXIT rc={proc.returncode}", flush=True)
+                      return 34
+                  try:
+                      measured = subprocess.run(
+                          [capture, "capture", str(proc.pid), row[2].decode("ascii")],
+                          stdin=subprocess.DEVNULL, timeout=30, check=False)
+                  except subprocess.TimeoutExpired:
+                      print("PROBE_RESULT=UNMEASURED_CAPTURE_TIMEOUT", flush=True)
+                      return 36
+                  except OSError:
+                      print("PROBE_RESULT=UNMEASURED_CAPTURE_START", flush=True)
+                      return 37
+                  if proc.poll() is not None:
+                      print(f"PROBE_RESULT=UNMEASURED_OWNER_EXIT_DURING_CAPTURE rc={proc.returncode}", flush=True)
+                      return 38
+                  print(f"PROBE_RESULT=CAPTURE_RETURN rc={measured.returncode}", flush=True)
+                  return measured.returncode
+              finally:
+                  proc.stdout.close()
+                  if proc.poll() is None:
+                      try:
+                          proc.terminate()
+                          proc.wait(timeout=2)
+                      except ProcessLookupError:
+                          pass
+                      except subprocess.TimeoutExpired:
+                          proc.kill()
+                  proc.wait()
+          
+          cases = [("default", "default"), ("explicit27.3", "default"), ("default", "explicit27.3")]
+          results = [run(*case) for case in cases]
+          print("owner_default_capture_default=%d owner_explicit_capture_default=%d "
+                "owner_default_capture_explicit=%d" % tuple(results), flush=True)
+          sys.exit(0 if results == [0,0,0] else 1)
+          PY
