@@ -97,10 +97,10 @@ jobs:
         run: |
           sources=/etc/apt/sources.list.d/ubuntu.sources
           if [[ "$TARGET_ARCH" == x64 ]]; then
-            # The regional EC2 archive stalled or throttled x64 runner downloads.
+            # Hosted x64 runners can use either the regional EC2 or Azure archive.
             # Keep suites, components and the Ubuntu archive keyring from the runner.
             sources=$(mktemp "$RUNNER_TEMP/ubuntu-XXXXXX.sources")
-            sed -E 's#https?://[[:alnum:]-]+\.ec2\.archive\.ubuntu\.com/ubuntu#https://archive.ubuntu.com/ubuntu#g' /etc/apt/sources.list.d/ubuntu.sources > "$sources"
+            sed -E 's#https?://([[:alnum:]-]+\.ec2|azure)\.archive\.ubuntu\.com/ubuntu#https://archive.ubuntu.com/ubuntu#g' /etc/apt/sources.list.d/ubuntu.sources > "$sources"
             chmod 644 "$sources"
           fi
           apt_options=(-o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=- -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o DPkg::Lock::Timeout=60)
