@@ -97,10 +97,14 @@ jobs:
         run: |
           sources=/etc/apt/sources.list.d/ubuntu.sources
           if [[ "$TARGET_ARCH" == x64 ]]; then
-            # Hosted x64 runners can use either the regional EC2 or Azure archive.
-            # Keep suites, components and the Ubuntu archive keyring from the runner.
+            # Hosted x64 runners can reference Azure through an APT mirror list.
+            # Rewrite only this job's source copy; preserve suites and signing keys.
             sources=$(mktemp "$RUNNER_TEMP/ubuntu-XXXXXX.sources")
-            sed -E 's#https?://([[:alnum:]-]+\.ec2|azure)\.archive\.ubuntu\.com/ubuntu#https://archive.ubuntu.com/ubuntu#g' /etc/apt/sources.list.d/ubuntu.sources > "$sources"
+            sed -E '/^[[:space:]]*URIs:/s#https?://([[:alnum:]-]+\.ec2|azure)\.archive\.ubuntu\.com/ubuntu|mirror\+file:/etc/apt/apt-mirrors\.txt#https://archive.ubuntu.com/ubuntu#g' /etc/apt/sources.list.d/ubuntu.sources > "$sources"
+            if ! grep -Eq '^[[:space:]]*URIs:.*[[:space:]]https://archive\.ubuntu\.com/ubuntu/?([[:space:]]|$)' "$sources"; then
+              echo 'Expected Ubuntu main archive not found in the Linux x64 APT sources.' >&2
+              exit 1
+            fi
             chmod 644 "$sources"
           fi
           apt_options=(-o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=- -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o DPkg::Lock::Timeout=60)
