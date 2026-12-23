@@ -186,6 +186,7 @@ describe("assistant Markdown and LaTeX rendering", () => {
     expect(html).toContain('data-image-path="/tmp/codex-preview.png"');
     expect(html).toContain('src="/api/images/local?path=%2Ftmp%2Fcodex-preview.png&amp;cwd=%2Ftmp%2Fproject"');
     expect(html).not.toContain('src="/tmp/codex-preview.png"');
+    expect(renderAssistantMarkdown("![Chart](/tmp/plot.svg)", { cwd: "/tmp/project" })).toContain('src="/api/images/local?path=%2Ftmp%2Fplot.svg&amp;cwd=%2Ftmp%2Fproject"');
   });
 
   test("opens local image and code links in Files while remote image links remain viewable", () => {

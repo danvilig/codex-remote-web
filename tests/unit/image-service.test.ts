@@ -8,12 +8,15 @@ describe("local agent image boundary", () => {
   test("resolves absolute, relative and file URL image references inside an allowed root", () => {
     const root = mkdtempSync(join(tmpdir(), "codex-webui-image-"));
     const image = join(root, "preview.png");
+    const vectorImage = join(root, "plot.svg");
     try {
       writeFileSync(image, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      writeFileSync(vectorImage, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><path d="M0 0h1v1H0z"/></svg>');
       const canonicalImage = realpathSync(image);
       expect(resolveLocalImage(image, { cwd: root, home: root, allowedRoots: [root] })).toMatchObject({ path: canonicalImage, contentType: "image/png", size: 4 });
       expect(resolveLocalImage("./preview.png", { cwd: root, home: root, allowedRoots: [root] }).path).toBe(canonicalImage);
       expect(resolveLocalImage(new URL(`file://${image}`).href, { cwd: root, home: root, allowedRoots: [root] }).path).toBe(canonicalImage);
+      expect(resolveLocalImage(vectorImage, { cwd: root, home: root, allowedRoots: [root] })).toMatchObject({ contentType: "image/svg+xml", filename: "plot.svg" });
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
