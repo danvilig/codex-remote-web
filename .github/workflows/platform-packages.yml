@@ -11,8 +11,8 @@ permissions:
   contents: read
 jobs:
   macos-shell-compile:
-    name: compile-native-shell-macos-27
-    runs-on: xcode-27
+    name: compile-native-shell-macos-26
+    runs-on: macos-26
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -142,18 +142,17 @@ jobs:
             .artifacts/windows-desktop-installation.json
           if-no-files-found: error
 
-  macos-27:
-    name: validate-dmg-macos-27-arm64
+  macos-26:
+    name: validate-dmg-macos-26-arm64
     needs: packages
     # A broken Windows/Linux package must not hide the DMG result. If the
     # macOS 15 artifact is itself missing, download and validation still fail.
     if: ${{ !cancelled() }}
-    # The standard xcode-27 image runs macOS 27; verify sw_vers below
-    # so a changing runner label can never masquerade as this OS coverage.
-    runs-on: xcode-27
+    # Verify the actual OS below so a runner image change cannot be mistaken for macOS 26.
+    runs-on: macos-26
     timeout-minutes: 25
     env:
-      CODEX_WEBUI_EXPECT_MACOS_MAJOR: '27'
+      CODEX_WEBUI_EXPECT_MACOS_MAJOR: '26'
       CODEX_WEBUI_EXPECT_NATIVE_GATEWAY: '1'
     steps:
       - uses: actions/checkout@v4
@@ -166,7 +165,7 @@ jobs:
         with:
           bun-version-file: .bun-version
       - run: bun install --frozen-lockfile
-      - name: Verify actual macOS 27 runtime
+      - name: Verify actual macOS 26 runtime
         run: bun -e 'import { macOSValidationSystem } from "./scripts/macos-validation.ts"; console.log(await macOSValidationSystem());'
       - uses: actions/download-artifact@v4
         with:
@@ -183,12 +182,12 @@ jobs:
           shasum -a 256 -c "${portable}.sha256"
           echo "CODEX_WEBUI_INSTALLER=${GITHUB_WORKSPACE}/.artifacts/macos15-input/release/${installer}" >> "$GITHUB_ENV"
           echo "CODEX_WEBUI_PORTABLE_ARCHIVE=${GITHUB_WORKSPACE}/.artifacts/macos15-input/release/${portable}" >> "$GITHUB_ENV"
-      - name: Mount, install, launch and inspect the same DMG on macOS 27
+      - name: Mount, install, launch and inspect the same DMG on macOS 26
         run: bun tests/browser/installer.e2e.mjs
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: validation-macos-27-arm64
+          name: validation-macos-26-arm64
           overwrite: true
           include-hidden-files: true
           path: |

@@ -12,4 +12,4 @@ go vet -mod=readonly ./...
 CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags='-s -w' -o ../.artifacts/native-gateway .
 ```
 
-The tests use disposable directories and simulated Codex and Cloudflare responses. **Native platform packages** builds on macOS 15 and validates the exact same DMG on macOS 27. The installed package checks cover the native runtime, real PTY, Finder layout, visible desktop UI, background lifecycle and cleanup. Download quarantine and manual Gatekeeper approval are separate from CI's ad hoc signature verification.
+The tests use disposable directories and simulated Codex and Cloudflare responses. **Native platform packages** builds on macOS 15 and validates the exact same DMG on macOS 26. The installed package checks cover the native runtime, real PTY, Finder layout, visible desktop UI, background lifecycle and cleanup. Download quarantine and manual Gatekeeper approval are separate from CI's ad hoc signature verification.
