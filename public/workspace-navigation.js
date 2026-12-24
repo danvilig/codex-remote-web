@@ -72,8 +72,8 @@ export function createWorkspaceNavigation({ t, codexIcon, titleOf, shortPath, on
   function organize(anchor) {
     const change = (key, value) => { if (key === 'grouping') grouping = value; else sort = value; savePreferences(); render(snapshot); document.querySelector('#projectsOptions')?.focus(); };
     menu.open(anchor, [
-      { label: 'Organize sidebar', icon: 'panelLeft', children: [['project','By project','folder'], ['connection','By connection','monitor'], ['list','In one list','list']].map(([value,label,icon]) => ({ label, icon, checked: grouping === value, action: () => change('grouping', value) })) },
-      { label: 'Sort chats by', icon: 'sort', children: [['activity','Last activity'], ['created','Date created'], ['name','Name']].map(([value,label]) => ({ label, checked: sort === value, action: () => change('sort', value) })) },
+      { label: 'Organize sidebar', children: [['project','By project'], ['connection','By connection'], ['list','In one list']].map(([value,label]) => ({ label, checked: grouping === value, action: () => change('grouping', value) })) },
+      { label: 'Sort chats by', children: [['activity','Last activity'], ['created','Date created'], ['name','Name']].map(([value,label]) => ({ label, checked: sort === value, action: () => change('sort', value) })) },
     ]);
   }
   function projectGroup(cwd, items) {

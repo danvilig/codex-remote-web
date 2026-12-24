@@ -111,6 +111,15 @@ try {
     assert.equal(await popup.locator('svg, .icon-slot').count(), 0);
     await page.keyboard.press('Escape');
   }
+  await page.locator('#projectsOptions').tap();
+  for (const label of ['Organize sidebar', 'Sort chats by']) {
+    const entry = page.getByRole('menuitem', {name: label, exact: true});
+    assert.equal(await entry.locator('.icon-slot').count(), 1);
+    assert.equal(await entry.getAttribute('aria-haspopup'), 'menu');
+  }
+  await page.getByRole('menuitem', {name: 'Organize sidebar', exact: true}).tap();
+  assert.equal(await page.getByRole('menuitemradio', {name: 'By connection'}).locator('svg').count(), 0);
+  assert.equal(await page.getByRole('menuitemradio', {name: 'In one list'}).locator('svg').count(), 0);
   assert.deepEqual(errors, []);
 } finally {
   await browser?.close(); server.kill('SIGTERM'); await server.exited; rmSync(fixture, { recursive: true, force: true });
