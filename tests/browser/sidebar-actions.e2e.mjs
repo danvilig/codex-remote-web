@@ -100,7 +100,8 @@ try {
   assert.equal(await page.locator('[data-section=pinned] [data-id="thread-B"]').count(), 0);
   assert.equal(await project.locator('.project-label').textContent(), 'Example');
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.evaluate(() => globalThis.__codexWebuiDebug.setSidebarOpen(true));
+  await page.waitForFunction(() => document.documentElement.classList.contains('mobile-device'));
+  await page.locator('#toggleSidebar[aria-expanded=false]').tap();
   for (const [trigger, label, actions] of [
     [project.locator('.project-group-options'), 'Project options', ['Rename project', 'New chat in project', 'Archive project chats', 'Remove project']],
     [page.locator('[data-section=recents] [data-id=thread-A] .thread-options'), 'Chat options', ['Copy thread ID', 'Rename', 'Archive', 'Pin chat']],
