@@ -134,6 +134,7 @@ try {
   );
   await page.locator('#sidebarNotificationsButton').click();
   assert.equal(await page.locator('#settingsDialog').isVisible(), false);
+  assert.equal(await page.locator('[data-section=recents]').count(), 0);
   await page.evaluate(() =>
     globalThis.__codexWebuiDebug.notify('turn/completed', {
       threadId: 'thread-B',
@@ -142,7 +143,7 @@ try {
   );
   assert.equal(
     await page
-      .locator('[data-section=recents] [data-id]')
+      .locator('[data-section=notifications] [data-id]')
       .first()
       .getAttribute('data-id'),
     'thread-B'
