@@ -92,7 +92,7 @@ bun run candidate:prepare
 
 0.2.1 Beta.1 目标为 Linux x64/arm64、macOS Apple Silicon（macOS 15+）和 Windows x64（Windows 11）。不构建 Intel Mac、Windows ARM64 或 musl 包；既有发布标签和附件保持不变。版本变更、发布说明与候选验证先通过稳定化 PR；发布准备不等于授权打标签或公开上传。
 
-`.github/workflows/platform-packages.yml` 使用原生 `ubuntu-24.04`、`ubuntu-24.04-arm`、`macos-15` 和 `windows-2025` runner 生成候选包。发布使用受保护 `main` 上同一提交的成功 push Verify、已有版本标签，以及同仓库同提交、`run_attempt=1` 的 **Native platform packages** 完成记录；失败需新启动一次工作流，不能使用重跑产物。仓库所有者在 `main` 手动运行 **Publish platform release**，输入 `tag` 与 `candidate_run`。推送标签不会自动发布；发布流程校验并原样上传该候选包。
+`.github/workflows/platform-packages.yml` 使用原生 `ubuntu-24.04`、`ubuntu-24.04-arm`、`macos-15`、`macos-26` 和 `windows-2025` runner 生成候选包。发布使用受保护 `main` 上同一提交的成功 push Verify、已有版本标签，以及同仓库同提交、`run_attempt=1` 的 **Native platform packages** 完成记录；失败需新启动一次工作流，不能使用重跑产物。仓库所有者在 `main` 手动运行 **Publish platform release**，输入 `tag` 与 `candidate_run`。推送标签不会自动发布；发布流程校验并原样上传该候选包。
 
 macOS 包在 `macos-15` 构建，`LSMinimumSystemVersion` 必须保持 `15.0`。macOS 15 与 macOS 26 runner 分别验收同一份 macOS 15 构建 DMG，并核对 SHA-256、提交来源、安装、启动、界面与生命周期。两端通过 `sw_vers` 断言系统版本，并对首次打开、关闭后重开及最小化后重开的窗口分别保留系统截图和像素检查结果。`validation-macos-26-arm64` 保存 macOS 26 验收证据，并作为发布候选门槛。Safari 隔离与人工 Gatekeeper 允许仍需实机验收。
 
