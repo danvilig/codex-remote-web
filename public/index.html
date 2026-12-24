@@ -129,14 +129,17 @@
         <div class="composer-connection-status" id="composerConnectionStatus" role="status" data-i18n-ignore></div>
         <div class="composer-autocomplete" id="composerAutocomplete" role="listbox" aria-label="Composer suggestions" hidden></div>
         <div class="composer-context-tray" id="composerContextTray" aria-label="Attached context" hidden></div>
-        <textarea id="prompt" rows="1" placeholder="Do anything" aria-label="Task prompt"></textarea>
+        <div class="composer-input">
+          <button type="button" id="toggleComposerEditor" class="composer-circle-button" aria-label="Expand composer" title="Expand composer" aria-controls="prompt" aria-expanded="false"><span class="icon-slot" data-icon="maximize"></span></button>
+          <textarea id="prompt" rows="1" placeholder="Do anything" aria-label="Task prompt"></textarea>
+        </div>
         <div class="composer-footer">
           <div class="composer-left">
             <button type="button" class="composer-circle-button add-control" data-composer-control="add" title="Add" aria-label="Add" aria-haspopup="menu" aria-expanded="false"><span class="icon-slot" data-icon="plus"></span></button>
             <button type="button" class="composer-circle-button plan-control" id="planModeButton" data-composer-control="plan" title="Plan mode" aria-label="Plan mode" aria-pressed="false"><span class="icon-slot" data-icon="listChecks"></span></button>
 
             <div class="permission-picker" id="permissionPicker" data-composer-control="approval">
-              <button type="button" class="composer-text-button approval-control" id="modeButton" title="Change permissions" aria-haspopup="menu" aria-expanded="false"><span class="icon-slot" data-icon="shield"></span><span class="control-label">Ask for approval</span><span class="icon-slot chevron" data-icon="chevronDown"></span></button>
+              <button type="button" class="composer-text-button approval-control" id="modeButton" aria-label="Change permissions" title="Change permissions" aria-haspopup="menu" aria-expanded="false"><span class="icon-slot" data-icon="shield"></span><span class="control-label">Ask for approval</span><span class="icon-slot chevron" data-icon="chevronDown"></span></button>
               <div class="permission-menu" id="permissionMenu" role="menu" aria-label="How should Codex actions be approved?" hidden>
                 <div class="permission-options" id="permissionOptions"></div>
               </div>
@@ -144,7 +147,7 @@
           </div>
           <div class="composer-right">
             <div class="model-picker composer-model-control" id="modelPicker" data-composer-control="model">
-              <button type="button" class="composer-text-button model-trigger" id="modelButton" data-codex-intelligence-trigger aria-haspopup="dialog" aria-expanded="false"><span id="modelLabel">Loading models…</span><span id="effortLabel">Medium</span></button>
+              <button type="button" class="composer-text-button model-trigger" id="modelButton" aria-label="Reasoning and model" data-codex-intelligence-trigger aria-haspopup="dialog" aria-expanded="false"><span class="icon-slot compact-model-icon" data-icon="sparkles" aria-hidden="true"></span><span id="modelLabel">Loading models…</span><span id="effortLabel">Medium</span></button>
               <div class="model-menu" id="modelMenu" role="dialog" aria-label="Reasoning and model" hidden></div>
               <select id="effortSelect" class="sr-only" aria-label="Reasoning effort"><option value="medium">medium</option></select>
             </div>

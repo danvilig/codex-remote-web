@@ -60,6 +60,43 @@ try {
     await page.evaluate(()=>globalThis.__codexWebuiDebug.openThread('thread-A'));
     await page.waitForFunction(()=>globalThis.__codexWebuiDebug.state.active?.id==='thread-A');
     await page.locator('#prompt').fill('Keep this draft');
+    if(width<=720) {
+      progress=`${width}px: expanded composer`;
+      const send = page.locator('#sendButton'), prompt = page.locator('#prompt');
+      const toggle = page.locator('#toggleComposerEditor');
+      const model = page.locator('#modelButton'), permissions = page.locator('#modeButton');
+      const sendBox = await send.boundingBox(), modelBox = await model.boundingBox(), permissionsBox = await permissions.boundingBox();
+      assert.ok(sendBox.x + sendBox.width <= width);
+      assert.ok(Math.abs(sendBox.y + sendBox.height / 2 - (permissionsBox.y + permissionsBox.height / 2)) < 2);
+      assert.ok(Math.abs(modelBox.y - permissionsBox.y) < 2);
+      await model.tap();
+      await page.locator('#modelMenu').waitFor();
+      await model.tap();
+      await permissions.tap();
+      await page.locator('#permissionMenu').waitFor();
+      await permissions.tap();
+      const initial = await prompt.boundingBox();
+      await toggle.tap();
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+      assert.equal(await prompt.inputValue(), 'Keep this draft');
+      assert.ok((await prompt.boundingBox()).height > initial.height + 100);
+      if (width===390) await page.screenshot({path:artifact('mobile-expanded-composer.png')});
+      await page.evaluate(() => {
+        Object.defineProperty(visualViewport, 'height', { value: 400, configurable: true });
+        visualViewport.dispatchEvent(new Event('resize'));
+      });
+      const reduced = await prompt.boundingBox(), collapse = await toggle.boundingBox();
+      assert.ok(reduced.y + reduced.height <= 400 && collapse.y + collapse.height <= 400);
+      await page.evaluate(() => {
+        delete visualViewport.height;
+        visualViewport.dispatchEvent(new Event('resize'));
+      });
+      await prompt.fill('Keep this draft\nEdited while expanded');
+      await toggle.tap();
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+      assert.equal(await prompt.inputValue(), 'Keep this draft\nEdited while expanded');
+      await prompt.fill('Keep this draft');
+    }
     await page.evaluate(()=>{
       const debug=globalThis.__codexWebuiDebug;
       debug.syncTurnSnapshot({id:'overflow-turn',status:'completed',items:[

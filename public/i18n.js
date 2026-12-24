@@ -73,6 +73,8 @@ Object.assign(ZH_CN, {
   "No matching models": "没有匹配的模型",
   "Latest": "最新消息",
   "Show composer": "展开输入区",
+  "Expand composer": "展开编辑区",
+  "Collapse composer": "收起编辑区",
   "Conversation": "会话",
   "Delete": "删除",
   "Show password": "显示密码",
