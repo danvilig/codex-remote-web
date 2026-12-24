@@ -65,15 +65,15 @@ export function createWorkspaceNavigation({ t, codexIcon, titleOf, shortPath, on
       }},
       { label: 'Rename', action: () => onRename(thread) },
       { label: 'Archive', action: () => onArchive(thread) },
-      { label: pins.has(thread.id) ? 'Unpin chat' : 'Pin chat', icon: 'pin', action: () => pin.click() },
+      { label: pins.has(thread.id) ? 'Unpin chat' : 'Pin chat', action: () => pin.click() },
     ]);
     row.append(open, pin, options, remove); return row;
   }
   function organize(anchor) {
     const change = (key, value) => { if (key === 'grouping') grouping = value; else sort = value; savePreferences(); render(snapshot); document.querySelector('#projectsOptions')?.focus(); };
     menu.open(anchor, [
-      { label: 'Organize sidebar', icon: 'panelLeft', children: [['project','By project','folder'], ['connection','By connection','monitor'], ['list','In one list','list']].map(([value,label,icon]) => ({ label, icon, checked: grouping === value, action: () => change('grouping', value) })) },
-      { label: 'Sort chats by', icon: 'sort', children: [['activity','Last activity'], ['created','Date created'], ['name','Name']].map(([value,label]) => ({ label, checked: sort === value, action: () => change('sort', value) })) },
+      { label: 'Organize sidebar', children: [['project','By project'], ['connection','By connection'], ['list','In one list']].map(([value,label]) => ({ label, checked: grouping === value, action: () => change('grouping', value) })) },
+      { label: 'Sort chats by', children: [['activity','Last activity'], ['created','Date created'], ['name','Name']].map(([value,label]) => ({ label, checked: sort === value, action: () => change('sort', value) })) },
     ]);
   }
   function projectGroup(cwd, items) {
@@ -97,9 +97,9 @@ export function createWorkspaceNavigation({ t, codexIcon, titleOf, shortPath, on
         localStorage.setItem(aliasesKey, JSON.stringify(Object.fromEntries(aliases)));
         render(snapshot);
       }},
-      { label: 'New chat in project', icon: 'plus', action: () => onSelectProject(cwd) },
+      { label: 'New chat in project', action: () => onSelectProject(cwd) },
       { label: 'Archive project chats', action: () => onArchiveProject(cwd) },
-      { label: 'Remove project', icon: 'x', action: () => onRemoveProject(cwd) }]); };
+      { label: 'Remove project', action: () => onRemoveProject(cwd) }]); };
     summary.append(status, options); project.append(summary);
     if (!items.length) {
       const start = document.createElement('button'); start.type = 'button'; start.className = 'project-new-chat'; start.textContent = t('New chat'); start.onclick = () => onSelectProject(cwd); project.append(start);
