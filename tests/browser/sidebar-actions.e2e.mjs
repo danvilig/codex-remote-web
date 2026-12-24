@@ -31,6 +31,24 @@ try {
   await page.goto(base, { waitUntil: 'networkidle' });
   await page.waitForFunction(() => globalThis.__codexWebuiDebug?.state.threads.length >= 3);
   await page.locator('[data-section=pinned] [data-id="old-pin"]').waitFor();
+  const notifications = page.locator('#sidebarNotificationsButton');
+  const rows = page.locator('#threadList .thread-item');
+  const rowIds = () => rows.evaluateAll(items => items.map(item => item.dataset.id));
+  await page.evaluate(() => {
+    const debug = globalThis.__codexWebuiDebug;
+    debug.notify('thread/status/changed', { threadId: 'old-pin', status: { type: 'idle' } });
+    debug.notify('thread/status/changed', { threadId: 'thread-B', status: { type: 'idle' } });
+  });
+  await notifications.click();
+  const ordered = await rowIds();
+  assert.deepEqual(ordered.slice(0, 2), ['thread-B', 'old-pin']);
+  assert.equal(ordered.length, new Set(ordered).size);
+  assert.deepEqual(await page.locator('#threadList > details').evaluateAll(items => items.map(item => item.dataset.section)), ['notifications']);
+  await page.locator('[data-section=notifications] [data-id=thread-B] .thread-open').click();
+  await page.waitForFunction(() => globalThis.__codexWebuiDebug.state.active?.id === 'thread-B');
+  assert.equal(await rows.first().getAttribute('data-id'), 'thread-B');
+  await notifications.click();
+  assert.deepEqual(await page.locator('#threadList > details').evaluateAll(items => items.map(item => item.dataset.section)), ['pinned', 'projects', 'recents']);
   const refreshRecentWithoutOldPin = () => page.evaluate(() => {
     const recent = globalThis.__codexWebuiDebug.state.threads.filter(thread => thread.id !== 'old-pin');
     globalThis.__codexWebuiDebug.applyThreadSummaries(recent);

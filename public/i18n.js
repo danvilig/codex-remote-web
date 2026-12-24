@@ -154,6 +154,7 @@ Object.assign(ZH_CN, {
 
   "Manage Dock": "管理 Dock",
   "Choose which tools appear in the Dock. Hidden tools remain available in More.": "选择 Dock 中显示的工具。隐藏的工具仍可从“更多”打开。",
+  "Chats by notification": "按通知排序的会话",
   "Sort by notifications": "按通知排序",
   "Notification order enabled": "已启用通知排序",
   "Access identity": "访问身份",
