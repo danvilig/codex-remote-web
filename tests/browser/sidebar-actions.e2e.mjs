@@ -99,6 +99,18 @@ try {
   assert.equal(await options.count(), 0);
   assert.equal(await page.locator('[data-section=pinned] [data-id="thread-B"]').count(), 0);
   assert.equal(await project.locator('.project-label').textContent(), 'Example');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(() => globalThis.__codexWebuiDebug.setSidebarOpen(true));
+  for (const [trigger, label, actions] of [
+    [project.locator('.project-group-options'), 'Project options', ['Rename project', 'New chat in project', 'Archive project chats', 'Remove project']],
+    [page.locator('[data-section=recents] [data-id=thread-A] .thread-options'), 'Chat options', ['Copy thread ID', 'Rename', 'Archive', 'Pin chat']],
+  ]) {
+    await trigger.tap();
+    const popup = page.getByRole('menu', {name: label, exact: true});
+    assert.deepEqual(await popup.getByRole('menuitem').allTextContents(), actions);
+    assert.equal(await popup.locator('svg, .icon-slot').count(), 0);
+    await page.keyboard.press('Escape');
+  }
   assert.deepEqual(errors, []);
 } finally {
   await browser?.close(); server.kill('SIGTERM'); await server.exited; rmSync(fixture, { recursive: true, force: true });

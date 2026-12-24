@@ -65,7 +65,7 @@ export function createWorkspaceNavigation({ t, codexIcon, titleOf, shortPath, on
       }},
       { label: 'Rename', action: () => onRename(thread) },
       { label: 'Archive', action: () => onArchive(thread) },
-      { label: pins.has(thread.id) ? 'Unpin chat' : 'Pin chat', icon: 'pin', action: () => pin.click() },
+      { label: pins.has(thread.id) ? 'Unpin chat' : 'Pin chat', action: () => pin.click() },
     ]);
     row.append(open, pin, options, remove); return row;
   }
@@ -97,9 +97,9 @@ export function createWorkspaceNavigation({ t, codexIcon, titleOf, shortPath, on
         localStorage.setItem(aliasesKey, JSON.stringify(Object.fromEntries(aliases)));
         render(snapshot);
       }},
-      { label: 'New chat in project', icon: 'plus', action: () => onSelectProject(cwd) },
+      { label: 'New chat in project', action: () => onSelectProject(cwd) },
       { label: 'Archive project chats', action: () => onArchiveProject(cwd) },
-      { label: 'Remove project', icon: 'x', action: () => onRemoveProject(cwd) }]); };
+      { label: 'Remove project', action: () => onRemoveProject(cwd) }]); };
     summary.append(status, options); project.append(summary);
     if (!items.length) {
       const start = document.createElement('button'); start.type = 'button'; start.className = 'project-new-chat'; start.textContent = t('New chat'); start.onclick = () => onSelectProject(cwd); project.append(start);
