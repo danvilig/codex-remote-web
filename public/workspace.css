@@ -48,12 +48,12 @@
 }
 .remote-workspace { background: var(--workspace-chrome); font-size: 14px; }
 .remote-workspace :focus-visible { outline: 2px solid #619cf5; outline-offset: 3px; }
-.remote-workspace .composer > textarea:focus-visible {
+.remote-workspace .composer > textarea:focus-visible, .remote-workspace .composer-input > textarea:focus-visible {
   outline:none;
   background:linear-gradient(var(--app-link),var(--app-link)) left bottom / 20px 2px no-repeat;
 }
 @media(forced-colors:active) {
-  .remote-workspace .composer > textarea:focus-visible { outline:2px solid Highlight; outline-offset:0; }
+  .remote-workspace .composer > textarea:focus-visible, .remote-workspace .composer-input > textarea:focus-visible { outline:2px solid Highlight; outline-offset:0; }
 }
 html[data-theme="dark"] { --composer-focus:#91baff; }
 .skip-to-prompt { position:fixed; z-index:100; inset:8px auto auto 12px; padding:8px 12px; border-radius:6px; background:var(--app-panel); color:var(--app-text); }
@@ -1065,6 +1065,39 @@ a.turn-change-file:is(:hover,:focus-visible) .turn-change-path { text-decoration
 .conversation-usage .context-usage { width:14px; height:14px; flex-basis:14px; }
 @media(pointer:coarse) {
   .remote-workspace .composer :is(.model-trigger,.approval-control,.composer-delivery-choice) { min-height:44px; }
+}
+#toggleComposerEditor, #modelButton .compact-model-icon { display:none; }
+@media (max-width:720px) {
+  .remote-workspace #composer .composer-input { position:relative; }
+  .remote-workspace #toggleComposerEditor {
+    display:grid; position:absolute; inset-block-start:4px; inset-inline-end:4px;
+    width:44px; height:44px; place-items:center; border-radius:10px;
+  }
+  .remote-workspace #composer #prompt { padding-inline-end:52px; font-size:16px; }
+  .remote-workspace #composer > .composer-footer,
+  .remote-workspace #composer :is(.composer-left,.composer-right) { flex-wrap:nowrap; gap:2px; }
+  .remote-workspace #composer .composer-left { flex:1 0 auto; }
+  .remote-workspace #composer .composer-right { flex:none; }
+  .remote-workspace #composer :is(#modelLabel,#effortLabel,#modeButton .control-label,#modeButton .chevron) { display:none; }
+  .remote-workspace #composer :is(#modelButton,#modeButton) {
+    display:grid; place-items:center; width:40px; min-height:44px; padding:0;
+  }
+  #modelButton .compact-model-icon { display:inline-flex; }
+  .remote-workspace #composer .composer-delivery-choice { max-width:58px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .remote-workspace #composer.composer-editor-expanded {
+    position:fixed; z-index:30; display:flex; flex-direction:column;
+    inset-inline:max(10px, env(safe-area-inset-left)) max(10px, env(safe-area-inset-right));
+    inset-block-start:var(--editor-top, 15dvh);
+    inset-block-end:calc(var(--editor-bottom, 0px) + max(10px, env(safe-area-inset-bottom)));
+    margin:0; width:auto; max-width:none;
+  }
+  .remote-workspace #composer.composer-editor-expanded .composer-input { flex:1 1 0; min-height:0; display:flex; }
+  .remote-workspace #composer.composer-editor-expanded #prompt {
+    height:100% !important; min-height:0; max-height:none; field-sizing:fixed;
+  }
+  .remote-workspace #composer.composer-editor-expanded :is(.model-menu,.permission-menu) {
+    bottom:calc(var(--editor-bottom, 0px) + 64px);
+  }
 }
 .remote-workspace .model-menu .model-option[aria-pressed=true] .model-check { color:var(--app-link); }
 .explorer-row-line { margin-inline:4px; border-radius:5px; }

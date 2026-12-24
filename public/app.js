@@ -451,7 +451,7 @@ function setProjectless(){workspaceContextRequestGate.next();state.projectless=t
 function resetReviewState(){state.turnDiffs.clear();state.activeReview=null;reviewPatchState='undo';renderChanges()}
 function clearConversationRuntime(){runtimeProgress.clear();workspaceMenu.close();state.requestCards.clear();for(const animation of state.motion.values())animation?.destroy?.();state.items.clear();state.turns.clear();state.activities.clear();state.activityItems.clear();state.sideTasks.clear();state.dividers.clear();state.motion.clear();renderSideTasks()}
 function rememberActiveThread(id){if(id)localStorage.setItem(ACTIVE_THREAD_STORAGE_KEY,String(id));else localStorage.removeItem(ACTIVE_THREAD_STORAGE_KEY)}
-function startNewTask(){clearConversationLoad();saveComposerDraft();threadNavigationRequestGate.next();if(mobileSidebarEnabled())setSidebarOpen(false);resetActiveThreadSync();setActiveTurnId('');rememberActiveThread(null);state.active=null;threadModelOverride=false;renderModels();if(workspaceNavigation.hasRemovedProject(state.workspaceContext?.cwd))setProjectless();state.goalMode=false;state.composerMentions=[];state.turnWindow=null;clearConversationRuntime();state.changes.clear();resetReviewState();closeComposerAutocomplete();$('#threadTitle').textContent=t('New task');$('#threadPath').textContent=state.projectless?'':$('#projectPath').textContent;restoreComposerDraft();setPlanMode(false);syncProjectControl();renderContextTray();renderContextUsage();resizePrompt();if(!$('#summaryPanel').hidden)syncSummaryPanel();showEmpty();renderThreads();$('#prompt').focus();dispatchEvent(new Event('codex-webui:workspace-change'))}
+function startNewTask(){setComposerEditorExpanded(false);clearConversationLoad();saveComposerDraft();threadNavigationRequestGate.next();if(mobileSidebarEnabled())setSidebarOpen(false);resetActiveThreadSync();setActiveTurnId('');rememberActiveThread(null);state.active=null;threadModelOverride=false;renderModels();if(workspaceNavigation.hasRemovedProject(state.workspaceContext?.cwd))setProjectless();state.goalMode=false;state.composerMentions=[];state.turnWindow=null;clearConversationRuntime();state.changes.clear();resetReviewState();closeComposerAutocomplete();$('#threadTitle').textContent=t('New task');$('#threadPath').textContent=state.projectless?'':$('#projectPath').textContent;restoreComposerDraft();setPlanMode(false);syncProjectControl();renderContextTray();renderContextUsage();resizePrompt();if(!$('#summaryPanel').hidden)syncSummaryPanel();showEmpty();renderThreads();$('#prompt').focus();dispatchEvent(new Event('codex-webui:workspace-change'))}
 function useSelectedFolder(){
   const cwd=folderBrowse.selected;
   if(!cwd)return;
@@ -700,6 +700,7 @@ function finishConversationLoad(loader, thread, failed=false){
   void composerTools.refreshGoal(thread.id);scheduleActiveThreadSync(0);
 }
 async function openThread(id,fallbackSummary=null,retryRead=false){
+  setComposerEditorExpanded(false);
   if(accessSession?.required)return false;
   const navigationId=threadNavigationRequestGate.next();
   const cached=conversationCache.get(id),keepPreview=Boolean(cached&&conversationLoad?.cached&&state.active?.id===id);
@@ -1201,6 +1202,36 @@ function resizePrompt(){saveComposerDraft();if(!CSS.supports('field-sizing','con
 const conversationScroller = $('#conversation'), latestButton = $('#conversationLatest');
 const composerDock = $('.composer-dock'), expandMobileComposer = $('#expandMobileComposer');
 const narrowComposerLayout = matchMedia('(max-width:720px)');
+const composerEditorToggle = $('#toggleComposerEditor'), mainComposer = $('#composer');
+const composerViewport = window.visualViewport;
+function positionComposerEditor() {
+  if (!composerViewport || !mainComposer.classList.contains('composer-editor-expanded')) return;
+  mainComposer.style.setProperty('--editor-top', `${composerViewport.offsetTop + Math.min(88, composerViewport.height * .15)}px`);
+  mainComposer.style.setProperty('--editor-bottom', `${Math.max(0, innerHeight - composerViewport.offsetTop - composerViewport.height)}px`);
+}
+function setComposerEditorExpanded(expanded) {
+  if (mainComposer.classList.contains('composer-editor-expanded') === expanded) return;
+  mainComposer.classList.toggle('composer-editor-expanded', expanded);
+  composerEditorToggle.setAttribute('aria-expanded', String(expanded));
+  const label = t(expanded ? 'Collapse composer' : 'Expand composer');
+  composerEditorToggle.setAttribute('aria-label', label);
+  composerEditorToggle.title = label;
+  composerEditorToggle.innerHTML = codexIcon(expanded ? 'minimize' : 'maximize');
+  positionComposerEditor();
+}
+composerEditorToggle.onclick = () => {
+  const expanded = !mainComposer.classList.contains('composer-editor-expanded');
+  setComposerEditorExpanded(expanded);
+  if (expanded) $('#prompt').focus({preventScroll:true});
+};
+composerViewport?.addEventListener('resize', positionComposerEditor);
+composerViewport?.addEventListener('scroll', positionComposerEditor);
+mainComposer.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || event.defaultPrevented || !mainComposer.classList.contains('composer-editor-expanded')) return;
+  event.preventDefault();
+  composerEditorToggle.focus({preventScroll:true});
+  setComposerEditorExpanded(false);
+});
 let followingConversation = true, conversationScrollFrame = 0;
 function setMobileComposerCollapsed(collapsed){
   composerDock.classList.toggle('composer-collapsed',collapsed);
@@ -1213,6 +1244,7 @@ function updateConversationPosition(){
 conversationScroller.addEventListener('scroll',()=>{
   const {scrollHeight, scrollTop, clientHeight} = conversationScroller;
   updateConversationPosition();
+  if(mainComposer.classList.contains('composer-editor-expanded'))return;
   if(followingConversation && !expandMobileComposer.hidden){
     const restoreFocus = document.activeElement === expandMobileComposer;
     setMobileComposerCollapsed(false);
@@ -1228,7 +1260,10 @@ expandMobileComposer.onclick=()=>{
   setMobileComposerCollapsed(false);
   $('#prompt').focus({preventScroll:true});
 };
-narrowComposerLayout.addEventListener('change',()=>setMobileComposerCollapsed(false));
+narrowComposerLayout.addEventListener('change',()=>{
+  setComposerEditorExpanded(false);
+  setMobileComposerCollapsed(false);
+});
 latestButton.onclick=()=>{
   // Keep keyboard users at the conversation without opening the phone keyboard.
   conversationScroller.focus({preventScroll:true});
