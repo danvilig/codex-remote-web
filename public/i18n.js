@@ -73,6 +73,8 @@ Object.assign(ZH_CN, {
   "No matching models": "没有匹配的模型",
   "Latest": "最新消息",
   "Show composer": "展开输入区",
+  "Expand composer": "展开编辑区",
+  "Collapse composer": "收起编辑区",
   "Conversation": "会话",
   "Delete": "删除",
   "Show password": "显示密码",
@@ -154,8 +156,6 @@ Object.assign(ZH_CN, {
 
   "Manage Dock": "管理 Dock",
   "Choose which tools appear in the Dock. Hidden tools remain available in More.": "选择 Dock 中显示的工具。隐藏的工具仍可从“更多”打开。",
-  "Expand composer": "展开编辑区",
-  "Collapse composer": "收起编辑区",
   "Sort by notifications": "按通知排序",
   "Notification order enabled": "已启用通知排序",
   "Access identity": "访问身份",
