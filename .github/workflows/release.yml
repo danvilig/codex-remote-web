@@ -9,12 +9,6 @@ on:
       candidate_run:
         description: Completed Native platform packages run from main for this exact tag commit
         required: true
-      macos27_manual_sha256:
-        description: DMG SHA-256 personally verified on a macOS 27 Mac, only for a visible composite failure
-        required: false
-      macos27_manual_version:
-        description: macOS 27 version and build from sw_vers, for example 27.0.1 (26A434)
-        required: false
 
 permissions:
   actions: read
@@ -55,14 +49,12 @@ jobs:
             --jq 'any(.workflow_runs[]; .path == ".github/workflows/ci.yml" and .head_branch == "main" and .conclusion == "success")' | grep -qx true
           mkdir -p "$RUNNER_TEMP/candidate"
           gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${CANDIDATE_RUN}" > "$RUNNER_TEMP/candidate/run.json"
-          jq -e --arg sha "$revision" --arg repo "$GITHUB_REPOSITORY" '.head_sha == $sha and .head_repository.full_name == $repo and .head_branch == "main" and .path == ".github/workflows/platform-packages.yml" and (.event == "push" or .event == "workflow_dispatch") and .status == "completed" and .run_attempt == 1 and (.conclusion == "success" or .conclusion == "failure")' "$RUNNER_TEMP/candidate/run.json"
+          jq -e --arg sha "$revision" --arg repo "$GITHUB_REPOSITORY" '.head_sha == $sha and .head_repository.full_name == $repo and .head_branch == "main" and .path == ".github/workflows/platform-packages.yml" and (.event == "push" or .event == "workflow_dispatch") and .status == "completed" and .run_attempt == 1 and .conclusion == "success"' "$RUNNER_TEMP/candidate/run.json"
           gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${CANDIDATE_RUN}/attempts/1/jobs?per_page=100" > "$RUNNER_TEMP/candidate/jobs.json"
-          gh run download "$CANDIDATE_RUN" --repo "$GITHUB_REPOSITORY" --pattern 'release-*' --pattern 'validation-macos-27-arm64' --dir "$RUNNER_TEMP/candidate"
+          gh run download "$CANDIDATE_RUN" --repo "$GITHUB_REPOSITORY" --pattern 'release-*' --pattern 'validation-macos-26-arm64' --dir "$RUNNER_TEMP/candidate"
       - name: Check exact package checksums and native acceptance
         env:
           RELEASE_TAG: ${{ inputs.tag }}
-          MACOS27_MANUAL_SHA256: ${{ inputs.macos27_manual_sha256 }}
-          MACOS27_MANUAL_VERSION: ${{ inputs.macos27_manual_version }}
         run: node scripts/verify-platform-candidate.mjs "$RUNNER_TEMP/candidate" "$RELEASE_TAG" "$GITHUB_SHA"
       - name: Publish the verified artifacts without rebuilding
         env:
