@@ -6,10 +6,10 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { verifyCandidate } from '../../scripts/verify-platform-candidate.mjs';
 
-async function candidate(t, failedPhase = '') {
+async function candidate(t, failedPhase = '', tag = 'v0.2.3') {
   const dir = await mkdtemp(join(tmpdir(), 'crw-release-check-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const tag = 'v0.2.3', sha = 'a'.repeat(40), dmg = 'codex-remote-web-0.2.3-macos-arm64.dmg';
+  const sha = 'a'.repeat(40), dmg = `codex-remote-web-${tag.slice(1)}-macos-arm64.dmg`;
   const mac26 = 'validation-macos-26-arm64';
   const hash = createHash('sha256').update('archive fixture').digest('hex');
   const write = async (file, contents) => {
@@ -25,7 +25,7 @@ async function candidate(t, failedPhase = '') {
   };
   for (const [platform, suffixes] of Object.entries(archives)) {
     for (const suffix of suffixes) {
-      const name = `codex-remote-web-0.2.3-${suffix}`;
+      const name = `codex-remote-web-${tag.slice(1)}-${suffix}`;
       const path = `release-${platform}/${name}`;
       await write(path, 'archive fixture');
       await write(`${path}.sha256`, `${hash}  ${name}\n`);
@@ -82,6 +82,14 @@ test('verifies the exact candidate and emits only the 21 verified release assets
 test('rejects a failed macOS 26 platform gate without manual acceptance', async t => {
   const { verify } = await candidate(t, 'initial');
   await assert.rejects(verify(), /validate-dmg-macos-26-arm64/);
+});
+
+test('accepts a stable release tag and verifies the same exact candidate assets', async t => {
+  const { dir, verify } = await candidate(t, '', 'v0.2.2');
+  await verify();
+  const assets = (await readFile(join(dir, 'assets.txt'), 'utf8')).trim().split('\n');
+  assert.equal(new Set(assets).size, 21);
+  assert.match(await readFile(join(dir, 'acceptance.md'), 'utf8'), /macOS 26\.0\.1 \(26A434\) passed/);
 });
 
 test('rejects claimed macOS UI success if the window is blank after reopening', async t => {
