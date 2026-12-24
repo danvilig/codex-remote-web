@@ -19,7 +19,8 @@ export function createWorkspaceNavigation({ t, codexIcon, titleOf, shortPath, on
   let grouping = ['project', 'connection', 'list'].includes(preferences?.grouping) ? preferences.grouping : 'project';
   let sort = ['activity', 'created', 'name'].includes(preferences?.sort) ? preferences.sort : 'activity';
   let notificationSort = preferences?.notificationSort === true;
-  const unread = new Map(); let snapshot;
+  const unread = new Set(), notificationOrder = new Map();
+  let nextNotification = 0, snapshot;
   function syncNotificationButton(){
     const button=document.querySelector('#sidebarNotificationsButton'),badge=button.querySelector('.notification-count');
     button.setAttribute('aria-pressed',String(notificationSort));button.title=t(notificationSort?'Notification order enabled':'Sort by notifications');
@@ -43,7 +44,7 @@ export function createWorkspaceNavigation({ t, codexIcon, titleOf, shortPath, on
     open.onclick = () => onOpen(thread.id);
     const pin = document.createElement('button'); pin.type = 'button'; pin.className = 'thread-pin';
     pin.setAttribute('aria-label', t(pins.has(thread.id) ? 'Unpin chat' : 'Pin chat')); pin.title = pin.getAttribute('aria-label'); pin.setAttribute('aria-pressed', String(pins.has(thread.id))); pin.innerHTML = codexIcon('pin');
-    pin.onclick = () => { if (pins.has(thread.id)) pins.delete(thread.id); else pins.add(thread.id); localStorage.setItem(pinsKey, JSON.stringify([...pins])); onPinsChange?.(); render(snapshot); document.querySelector(`[data-section=recents] [data-id="${CSS.escape(thread.id)}"] .thread-pin`)?.focus(); };
+    pin.onclick = () => { if (pins.has(thread.id)) pins.delete(thread.id); else pins.add(thread.id); localStorage.setItem(pinsKey, JSON.stringify([...pins])); onPinsChange?.(); render(snapshot); document.querySelector(`[data-section=recents] [data-id="${CSS.escape(thread.id)}"] .thread-pin, [data-section=notifications] [data-id="${CSS.escape(thread.id)}"] .thread-pin`)?.focus(); };
     const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'thread-delete';
     remove.setAttribute('aria-label', t('Delete thread “{title}”', { title: titleOf(thread) })); remove.title = t('Delete thread'); remove.innerHTML = codexIcon('trash'); remove.onclick = () => onDelete(thread);
     if(unread.has(thread.id)||snapshot.pending?.has(thread.id)){
@@ -118,13 +119,12 @@ export function createWorkspaceNavigation({ t, codexIcon, titleOf, shortPath, on
     const time = thread => sort === 'created' ? timestamp(thread.createdAt) : timestamp(thread.recencyAt || thread.updatedAt || thread.createdAt);
     if(next.activeId)unread.delete(next.activeId);
     syncNotificationButton();
-    const priority=thread=>(next.pending?.has(thread.id)?2:unread.has(thread.id)?1:0);
-    const threads = next.threads.filter(thread => !query || `${titleOf(thread)} ${thread.cwd || ''}`.toLocaleLowerCase().includes(query)).sort((a, b) => (notificationSort ? priority(b)-priority(a)||(unread.get(b.id)||0)-(unread.get(a.id)||0) : 0) || (sort === 'name' ? titleOf(a).localeCompare(titleOf(b)) : time(b)-time(a)));
-    const pinned = disclosure('Pinned', 'pinned', pins.size > 0);
-    const pinnedThreads = threads.filter(thread => pins.has(thread.id));
-    for (const thread of pinnedThreads) pinned.append(threadRow(thread));
-    if (!pinnedThreads.length) { const empty = document.createElement('p'); empty.className = 'workspace-list-hint'; empty.textContent = t('Pin a chat to keep it here.'); pinned.append(empty); }
-    const projectSection = disclosure('Projects', 'projects'); projectSection.dataset.grouping = grouping;
+    const threads = next.threads
+      .filter(thread => !query || `${titleOf(thread)} ${thread.cwd || ''}`.toLocaleLowerCase().includes(query))
+      .sort((a, b) => (notificationSort ? (notificationOrder.get(b.id) ?? 0) - (notificationOrder.get(a.id) ?? 0) : 0)
+        || (sort === 'name' ? titleOf(a).localeCompare(titleOf(b)) : time(b) - time(a)));
+    const projectSection = notificationSort ? disclosure('Chats by notification', 'notifications') : disclosure('Projects', 'projects');
+    projectSection.dataset.grouping = notificationSort ? 'list' : grouping;
     const actions = document.createElement('span'); actions.className = 'project-section-actions';
     for (const [id, label, icon, action] of [['projectsOptions','Organize sidebar','sort',organize], ['projectButton','Add project','plus',onAddProject]]) {
       const button = document.createElement('button'); button.id = id; button.type = 'button'; button.title = t(label); button.setAttribute('aria-label', t(label)); button.innerHTML = codexIcon(icon);
@@ -132,6 +132,26 @@ export function createWorkspaceNavigation({ t, codexIcon, titleOf, shortPath, on
       button.onclick = event => { event.preventDefault(); event.stopPropagation(); action(button); }; actions.append(button);
     }
     projectSection.firstElementChild.append(actions);
+    if (notificationSort) {
+      const shown = new Set();
+      for (const thread of threads) {
+        if (shown.has(thread.id)) continue;
+        shown.add(thread.id);
+        projectSection.append(threadRow(thread));
+      }
+      if (!threads.length) {
+        const empty = document.createElement('p');
+        empty.className = 'workspace-list-hint';
+        empty.textContent = t(query ? 'No matching tasks' : 'Your chats will appear here.');
+        projectSection.append(empty);
+      }
+      root.replaceChildren(projectSection);
+      return;
+    }
+    const pinned = disclosure('Pinned', 'pinned', pins.size > 0);
+    const pinnedThreads = threads.filter(thread => pins.has(thread.id));
+    for (const thread of pinnedThreads) pinned.append(threadRow(thread));
+    if (!pinnedThreads.length) { const empty = document.createElement('p'); empty.className = 'workspace-list-hint'; empty.textContent = t('Pin a chat to keep it here.'); pinned.append(empty); }
     const groups = new Map();
     for (const cwd of projects) if (!removed.has(cwd) && (!query || cwd.toLocaleLowerCase().includes(query))) groups.set(cwd, []);
     for (const thread of threads) { const key = thread.projectless || !thread.cwd ? '' : thread.cwd; if (!key || removed.has(key)) continue; if (!groups.has(key)) groups.set(key, []); groups.get(key).push(thread); }
@@ -156,7 +176,18 @@ export function createWorkspaceNavigation({ t, codexIcon, titleOf, shortPath, on
       onPinsChange?.();
     },
     toggleNotifications(){notificationSort=!notificationSort;savePreferences();syncNotificationButton();if(snapshot)render(snapshot);},
-    notify(threadId){if(threadId&&threadId!==snapshot?.activeId){unread.set(threadId,Date.now());if(unread.size>500)unread.delete(unread.keys().next().value);}if(snapshot)render(snapshot);},
+    notify(threadId) {
+      if (!threadId) return;
+      // Gateway events arrive in order. Keep that order even when a chat is read.
+      notificationOrder.delete(threadId);
+      notificationOrder.set(threadId, ++nextNotification);
+      if (notificationOrder.size > 500) notificationOrder.delete(notificationOrder.keys().next().value);
+      if (threadId !== snapshot?.activeId) {
+        unread.add(threadId);
+        if (unread.size > 500) unread.delete(unread.values().next().value);
+      }
+      if (snapshot) render(snapshot);
+    },
     registerProject(cwd, explicit = false) { if (!absoluteProjectPath(cwd) || (removed.has(cwd) && !explicit) || (projects.has(cwd) && !removed.has(cwd))) return; removed.delete(cwd); projects.add(cwd); saveProjects(); if (snapshot) render(snapshot); },
     removeProject(cwd) { projects.delete(cwd); removed.add(cwd); delete sections[`project:${cwd}`]; localStorage.setItem(sectionsKey, JSON.stringify(sections)); saveProjects(); },
     hasRemovedProject(cwd) { return removed.has(cwd); },
