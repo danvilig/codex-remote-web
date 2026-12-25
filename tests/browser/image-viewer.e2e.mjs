@@ -4,11 +4,12 @@ import { chromium } from 'playwright';
 import { launchOptions } from '../helpers/browser-runtime.mjs';
 import { isolatedWorkspace } from '../helpers/isolated-workspace.mjs';
 
-const fixture=await isolatedWorkspace();
-const base=fixture.base;
-const imageA=join(fixture.project,'codex-webui-agent-image-a.png');
-const imageB=join(fixture.project,'codex-webui-agent-image-b.png');
-const imageSvg=join(fixture.project,'codex-webui-agent-image.svg');
+const fixture=process.env.CODEX_WEBUI_TEST_URL ? null : await isolatedWorkspace();
+const base=process.env.CODEX_WEBUI_TEST_URL||fixture.base;
+const project=fixture?.project||'/tmp';
+const imageA=join(project,'codex-webui-agent-image-a.png');
+const imageB=join(project,'codex-webui-agent-image-b.png');
+const imageSvg=join(project,'codex-webui-agent-image.svg');
 const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jT1sAAAAASUVORK5CYII=', 'base64');
 writeFileSync(imageA,png);
 writeFileSync(imageB,png);
@@ -105,5 +106,5 @@ try{
   console.log(JSON.stringify({endpoint:'ok',result:{...result,markdownButton:!!result.markdownButton},viewer,citationResult,mobile,errors},null,2));
 }finally{
   await browser?.close();
-  await fixture.close();
+  await fixture?.close();
 }
