@@ -424,6 +424,7 @@ export function createHttpHandler(context: any) {
         "cache-control": "private, max-age=60",
         "cross-origin-resource-policy": "same-origin",
         "x-content-type-options": "nosniff",
+        ...(image.contentType === "image/svg+xml" ? { "content-security-policy": "default-src 'none'; sandbox" } : {}),
       });
       res.end(readFileSync(image.path));
     } catch {

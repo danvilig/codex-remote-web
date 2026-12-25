@@ -213,14 +213,14 @@ func TestWorkspaceLibraryPaginationAndImagePolicy(t *testing.T) {
 	for i := range 105 {
 		workspaceFixtureWrite(t, project, fmt.Sprintf("assets/%03d.png", i), "image data", 0600)
 	}
-	workspaceFixtureWrite(t, project, "assets/unsafe.svg", "<svg></svg>", 0600)
+	workspaceFixtureWrite(t, project, "assets/chart.svg", `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><path d="M0 0h1v1H0z"/></svg>`, 0600)
 	mux := http.NewServeMux()
 	s.register(mux)
 	values := url.Values{"cwd": {project}, "images": {"true"}}
 	for i, page := range []struct {
 		count int
 		next  *int
-	}{{100, new(100)}, {5, nil}} {
+	}{{100, new(100)}, {6, nil}} {
 		var result struct {
 			Items      []workspaceEntry
 			NextCursor *int
@@ -234,9 +234,9 @@ func TestWorkspaceLibraryPaginationAndImagePolicy(t *testing.T) {
 			values.Set("cursor", fmt.Sprint(*page.next))
 		}
 	}
-	r := workspaceRequest(mux, "GET", "/api/images/local", url.Values{"path": {"assets/unsafe.svg"}}, "", "")
-	if r.Code != 404 {
-		t.Fatalf("active image accepted: %d", r.Code)
+	r := workspaceRequest(mux, "GET", "/api/images/local", url.Values{"path": {"assets/chart.svg"}}, "", "")
+	if r.Code != 200 || r.Header().Get("Content-Type") != "image/svg+xml" || !strings.Contains(r.Header().Get("Content-Security-Policy"), "sandbox") || !strings.Contains(r.Body.String(), "<svg") {
+		t.Fatalf("sandboxed SVG image: %d %v %s", r.Code, r.Header(), r.Body)
 	}
 	r = workspaceRequest(mux, "GET", "/api/images/local", url.Values{"path": {"assets/000.png"}}, "", "")
 	if r.Code != 200 || r.Header().Get("Content-Type") != "image/png" || r.Header().Get("Cross-Origin-Resource-Policy") != "same-origin" {

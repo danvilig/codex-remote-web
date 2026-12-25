@@ -321,7 +321,7 @@ func (s *workspace) openFile(input, cwd string, roots []string, limit int64, ima
 }
 
 var workspaceImageTypes = map[string]string{
-	".avif": "image/avif", ".bmp": "image/bmp", ".gif": "image/gif", ".jpeg": "image/jpeg", ".jpg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
+	".avif": "image/avif", ".bmp": "image/bmp", ".gif": "image/gif", ".jpeg": "image/jpeg", ".jpg": "image/jpeg", ".png": "image/png", ".svg": "image/svg+xml", ".webp": "image/webp",
 }
 
 func workspaceRespond(w http.ResponseWriter, status int, payload any) {
@@ -464,6 +464,9 @@ func (s *workspace) download(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", cache)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+	if contentType == "image/svg+xml" {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	}
 	w.WriteHeader(200)
 	_, _ = io.CopyN(workspaceDownloadWriter{
 		writer: w, context: r.Context(), control: http.NewResponseController(w),
