@@ -1,25 +1,25 @@
-import { writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { launchOptions } from '../helpers/browser-runtime.mjs';
 import { isolatedWorkspace } from '../helpers/isolated-workspace.mjs';
 
-const fixture=process.env.CODEX_WEBUI_TEST_URL ? null : await isolatedWorkspace();
-const base=process.env.CODEX_WEBUI_TEST_URL||fixture.base;
-const project=fixture?.project||'/tmp';
+const target=process.env.CODEX_WEBUI_TEST_URL;
+const fixture=target ? null : await isolatedWorkspace();
+const base=target||fixture.base;
+const project=fixture?.project||mkdtempSync('/tmp/crw-image-viewer-');
 const imageA=join(project,'codex-webui-agent-image-a.png');
 const imageB=join(project,'codex-webui-agent-image-b.png');
 const imageSvg=join(project,'codex-webui-agent-image.svg');
 const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jT1sAAAAASUVORK5CYII=', 'base64');
-writeFileSync(imageA,png);
-writeFileSync(imageB,png);
-writeFileSync(imageSvg,'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="8" viewBox="0 0 12 8"><rect width="12" height="8" fill="#3366cc"/></svg>');
-
 let browser;
 try{
-  const imageResponse=await fetch(`${base}/api/images/local?path=${encodeURIComponent(imageA)}&cwd=${encodeURIComponent(fixture.project)}`);
+  writeFileSync(imageA,png);
+  writeFileSync(imageB,png);
+  writeFileSync(imageSvg,'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="8" viewBox="0 0 12 8"><rect width="12" height="8" fill="#3366cc"/></svg>');
+  const imageResponse=await fetch(`${base}/api/images/local?path=${encodeURIComponent(imageA)}&cwd=${encodeURIComponent(project)}`);
   if(!imageResponse.ok||imageResponse.headers.get('content-type')!=='image/png'||(await imageResponse.arrayBuffer()).byteLength!==png.byteLength)throw new Error('Local image endpoint did not return the PNG');
-  const svgResponse=await fetch(`${base}/api/images/local?path=${encodeURIComponent(imageSvg)}&cwd=${encodeURIComponent(fixture.project)}`);
+  const svgResponse=await fetch(`${base}/api/images/local?path=${encodeURIComponent(imageSvg)}&cwd=${encodeURIComponent(project)}`);
   if(!svgResponse.ok||svgResponse.headers.get('content-type')!=='image/svg+xml'||!svgResponse.headers.get('content-security-policy')?.includes('sandbox')||(await svgResponse.text()).indexOf('<svg')<0)throw new Error('Local image endpoint did not return a sandboxed SVG');
   const deniedResponse=await fetch(`${base}/api/images/local?path=${encodeURIComponent(new URL('../../package.json',import.meta.url).pathname)}`);
   if(deniedResponse.status!==404)throw new Error(`Non-image local files must be rejected, got ${deniedResponse.status}`);
@@ -106,5 +106,6 @@ try{
   console.log(JSON.stringify({endpoint:'ok',result:{...result,markdownButton:!!result.markdownButton},viewer,citationResult,mobile,errors},null,2));
 }finally{
   await browser?.close();
-  await fixture?.close();
+  if(fixture)await fixture.close();
+  else rmSync(project,{recursive:true,force:true});
 }
